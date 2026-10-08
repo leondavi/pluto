@@ -5,7 +5,7 @@ This harness compares two ways of coordinating a team of four LLM workers:
 - **Native subagents.** One `claude -p` orchestrator drives four subagents (`w1`..`w4`) through the Agent tool.
 - **Pluto.** Five independent `claude -p` processes (`orch` and `w1`..`w4`), each with its own Pluto MCP identity.
 
-Every run uses the model and the shared storage CLI. The write-up is in [`docs/research/subagents-vs-pluto-communication.md`](../../docs/research/subagents-vs-pluto-communication.md).
+Every run uses the model and the shared storage CLI. The write-up is in [`docs/research/subagents-vs-pluto-communication.md`](../../subagents-vs-pluto-communication.md).
 
 ## Files
 
@@ -23,8 +23,8 @@ Every run uses the model and the shared storage CLI. The write-up is in [`docs/r
 
 ```bash
 ./PlutoServer.sh --build                        # once: builds beams into /tmp/pluto/build
-python3 experiments/subagents_vs_pluto/run_experiment.py --scenario all --condition all --reps 5
-python3 experiments/subagents_vs_pluto/analyze.py
+python3 docs/research/experiments/subagents_vs_pluto/run_experiment.py --scenario all --condition all --reps 5
+python3 docs/research/experiments/subagents_vs_pluto/analyze.py
 ```
 
 Requirements:

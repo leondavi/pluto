@@ -195,6 +195,6 @@ Expected wall-time on a current Mac mini: **roughly 35–55 minutes**
 
 For the result tables and the actual quality findings each setup
 produced, see
-[`logitstics_multiagent_vs_solo_demo.md`](logitstics_multiagent_vs_solo_demo.md).
+[`logistics_multiagent_vs_solo_demo.md`](logistics_multiagent_vs_solo_demo.md).
 For the problem definition and grading rubric, see
 [`problem-and-task.md`](problem-and-task.md).

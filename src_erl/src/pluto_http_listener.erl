@@ -172,6 +172,9 @@ serve(Sock, IdleMs) ->
 dispatch(Method, <<"/jobs", _/binary>> = Path, Headers, Body, Sock) ->
     {Status, RespBody} = pluto_job_http:handle(Method, Path, Headers, Body, Sock),
     {Status, RespBody, []};
+%% Join links for PlutoSmartTasks serve a script, a zip and plain text.
+dispatch(Method, <<"/pst/join/", _/binary>> = Path, Headers, _Body, Sock) ->
+    pluto_job_join:handle(Method, Path, Headers, Sock);
 dispatch(Method, Path, _Headers, Body, Sock) ->
     case route(Method, Path, Body, Sock) of
         {Status, RespBody} when is_integer(Status) -> {Status, RespBody, cors_headers()};

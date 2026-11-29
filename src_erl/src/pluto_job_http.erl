@@ -10,7 +10,7 @@
 
 -include("pluto.hrl").
 
--export([handle/5]).
+-export([handle/5, peer_allowed/1]).
 
 -import(pluto_job_store, [opt/2, opt/3, now_ms/0]).
 -import(pluto_job_schema, [agent/1, actor/1]).
@@ -20,14 +20,31 @@
     {pos_integer(), map()}.
 handle('POST', <<"/jobs/", Op/binary>>, Headers, Body, Sock) ->
     case authorize(Headers, Sock) of
-        ok ->
+        {ok, Who} ->
             case pluto_protocol_json:decode(Body) of
-                {ok, R} when is_map(R) -> dispatch(Op, R);
+                {ok, R} when is_map(R) ->
+                    case permitted(Who, Op, R) of
+                        ok         -> dispatch(Op, R);
+                        {error, W} -> {403, err(W)}
+                    end;
                 _ -> {400, err(<<"bad_json">>)}
             end;
         {error, Code, Why} -> {Code, err(Why)}
     end;
 handle(_, _, _, _, _) -> {405, err(<<"method_not_allowed">>)}.
+
+%% An agent that joined through a link acts as itself only: it may not
+%% manage links, prune, act as the user, or speak for another agent.
+permitted(owner, _, _) -> ok;
+permitted({agent, A}, Op, R) ->
+    Owner = [<<"link_create">>, <<"link_list">>, <<"link_revoke">>, <<"prune">>,
+             <<"history">>, <<"stats">>],
+    case {lists:member(Op, Owner), opt(<<"as_user">>, R, false), opt(<<"agent_id">>, R)} of
+        {true, _, _}  -> {error, <<"not_allowed_for_agent_key">>};
+        {_, true, _}  -> {error, <<"not_allowed_for_agent_key">>};
+        {_, _, A}     -> ok;
+        _             -> {error, <<"agent_key_is_for_another_agent">>}
+    end.
 
 dispatch(Op, R) ->
     try
@@ -99,8 +116,12 @@ check_key(Headers, Key) ->
                 _ -> <<>>
             end,
     case crypto:hash_equals(crypto:hash(sha256, Given), crypto:hash(sha256, Key)) of
-        true  -> ok;
-        false -> {error, 401, ?ERR_BAD_KEY}
+        true  -> {ok, owner};
+        false ->
+            case pluto_job_invite:member(Given) of
+                {ok, Agent} -> {ok, {agent, Agent}};
+                error       -> {error, 401, ?ERR_BAD_KEY}
+            end
     end.
 
 %%====================================================================
@@ -140,6 +161,9 @@ op(<<"prune">>, R) ->
         {ok, Ids} -> {ok, #{<<"jobs">> => Ids}};
         E         -> E
     end;
+op(<<"link_create">>, R) -> pluto_job_invite:create(R);
+op(<<"link_list">>, _)   -> pluto_job_invite:list();
+op(<<"link_revoke">>, R) -> pluto_job_invite:revoke(opt(<<"id">>, R));
 op(_, _) -> {error, <<"no_such_operation">>}.
 
 job(R) ->

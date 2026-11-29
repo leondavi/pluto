@@ -9,11 +9,56 @@ run concurrently without the LLM managing the underlying process.
 
 ```bash
 ./PlutoServer.sh --daemon
-./PlutoSmartTasks.sh --agent-id coder-1                        # Claude Code
+./PlutoSmartTasks.sh                                           # a join link for any agent
+./PlutoSmartTasks.sh --agent-id coder-1                        # launch Claude Code with it
 ./PlutoSmartTasks.sh --agent-id coder-2 --framework copilot
 ./PlutoSmartTasks.sh --agent-id coder-3 --with-pluto           # plus pluto_* tools
 ./PlutoSmartTasks.sh --manage                                  # you, not the agent
 ```
+
+## Join link
+
+Run `PlutoSmartTasks.sh` without arguments (or with `--url`) and it prints a
+temporary link. Paste it into any agent that has a shell: the agent runs one
+command, and the server gives it everything else.
+
+```bash
+./PlutoSmartTasks.sh                       # open for 15 minutes
+./PlutoSmartTasks.sh --url-duration 5m     # or 300, 90s, 1h
+./PlutoSmartTasks.sh --url-revoke          # close every open link now
+./PlutoSmartTasks.sh --url-revoke 3fa9c2   # close one (id or prefix)
+```
+
+The link alone is on stdout (`url=$(./PlutoSmartTasks.sh --url)`); the
+instructions go to stderr. What the agent does with it:
+
+```bash
+curl -sSL 'http://127.0.0.1:9202/pst/join/<token>' | sh -s -- worker-1
+~/.pluto/pst/agents/worker-1/pst help
+```
+
+- **What the link serves.** An installer (a shell script whose comments explain
+  it to an agent that only reads it), the `pst` client (Python standard library
+  only, no repository or venv needed) and, on joining, a key for that agent.
+  The agent needs `curl` and `python3`.
+- **Many agents, one link.** Each agent joins under its own name (letters,
+  digits, `.`, `_`, `-`; a random `agent-…` name without one) and gets a key of
+  its own. `pst` lands in `~/.pluto/pst/agents/<name>/pst` (`PST_INSTALL_DIR`
+  moves it); the agent calls it by that full path.
+- **Open, then closed.** A link is open for 15 minutes unless `--url-duration`
+  says otherwise (at most 7 days). After it closes or is revoked, no new agent
+  can join, and an agent that tries is told the link has closed. Agents that
+  already joined keep working: the link controls who may join, not how long
+  they may work.
+- **What a joined agent may do.** Everything `pst` does, as itself only. Its key
+  is refused for another `agent_id`, for acting as the user, and for links,
+  `prune`, `history` and `stats`.
+- **Where agents run.** Like `/jobs/*`, the link answers loopback peers only, so
+  agents run on the server's machine. With `allow_remote` other machines can
+  join, but commands that read logs from the SmartTasks home (`each`, `follow`)
+  need that directory to be shared.
+- **No MCP wake-ups.** A joined agent uses `pst wait` rather than being woken
+  by the adapter; launch with `--agent-id` for wake-ups.
 
 ## The `pst` command
 
@@ -263,6 +308,11 @@ every hash and never runs anything.
   (mode 0600), accepts loopback only, and sends no CORS headers.
 - The key is the boundary. Ownership coordinates agents; it does not isolate
   them, since all agents of one user hold the same key.
+- A join link is a short-lived invitation to run commands as the server's
+  user: share it only with agents you would give a shell. Links and agent keys
+  are stored as SHA-256 digests in `invites.json` (mode 0600) in the SmartTasks
+  home; the token itself is shown once and is never a key. An agent key is
+  bound to its agent's name (see [Join link](#join-link)).
 - Jobs run as the server's OS user, outside the agent CLI's Bash permission
   rules. The launcher never pre-approves `job_start`.
 - Commands, arguments, directories and output are stored unencrypted. `env`
@@ -287,7 +337,11 @@ otherwise.
 `POST /jobs/<op>` with `Authorization: Bearer <key>` and a JSON body that
 includes `agent_id`: `start status list open window next grep analyze watch wait control
 input transfer stream review manifest export import notices history stats
-prune`. Errors are `{"status":"error","reason":"..."}`. Send a `request_id`
+prune link_create link_list link_revoke`. `link_create` takes `duration_ms`
+(default 900000) and returns the `token` once; `link_revoke` takes an `id`, or
+none for all. Join links are served at `GET /pst/join/<token>` (installer),
+`GET /pst/join/<token>/client.zip` and `POST /pst/join/<token>/key?agent=<name>`
+(the agent's key, as text). Errors are `{"status":"error","reason":"..."}`. Send a `request_id`
 with changing calls to make retries safe. `start` takes `watch` (rules), `params` and, for
 many jobs, `batch`: a list of `{name, command, params}`. `wait` takes `until` = `exit`,
 `output`, `idle` (`idle_ms`), `pattern`, `watch` or `follow` (hits meant to be told, or
@@ -311,7 +365,7 @@ cancelled, and line numbers far past the last manifest chunk are null.
 python -m pytest tests/
 PLUTO_LIVE_TESTS=1 python -m pytest tests/test_smart_tasks_live.py \
     tests/test_smart_tasks_output_live.py tests/test_smart_tasks_cli.py \
-    tests/test_smart_tasks_actions_live.py
+    tests/test_smart_tasks_actions_live.py tests/test_smart_tasks_links_live.py
 ```
 
 The live tests start their own server on free ports.
@@ -321,3 +375,5 @@ The live tests start their own server on free ports.
 An agent restarted under the same id on the same machine, also after `kill -9`,
 owns its predecessor's jobs. The launcher may still refuse an id whose crashed
 session has not expired; pass `--allow-rename`, and the adapter takes the id back.
+An agent that joined through a link is identified by its name and key; joining
+again under the same name gives a new key and the same jobs.

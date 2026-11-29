@@ -164,6 +164,6 @@ dimensions:
 | Trade-off honesty | whether candidates' objective vectors actually differ on the built-in scenario, or collapse to identical numbers |
 
 Insights and the actual run table live in
-[`logitstics_multiagent_vs_solo_demo.md`](logitstics_multiagent_vs_solo_demo.md).
+[`logistics_multiagent_vs_solo_demo.md`](logistics_multiagent_vs_solo_demo.md).
 The Pluto coordination layer the teams are running on is described in
 [`pluto-setup-and-usage.md`](pluto-setup-and-usage.md).

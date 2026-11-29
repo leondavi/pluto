@@ -16,6 +16,10 @@ import pluto_jobs_def as defs
 from pluto_sdk.errors import PlutoError
 from pluto_sdk.http_client import PlutoHttpClient
 
+#: Key given by a join link (``PlutoSmartTasks.sh --url``); never put in a
+#: job's environment.
+KEY_ENV = "PST_KEY"
+
 _REPO_CONFIG = os.path.normpath(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "..", "config",
     "pluto_config.json"))
@@ -50,6 +54,9 @@ class PlutoJobsClient:
         self._key: Optional[str] = None
 
     def _read_key(self) -> str:
+        # An agent that joined through a link has a key of its own.
+        if os.environ.get(KEY_ENV):
+            return os.environ[KEY_ENV].strip()
         path = os.path.join(smarttasks_home(), defs.KEY_FILE)
         try:
             with open(path, encoding="ascii") as f:
@@ -72,7 +79,7 @@ class PlutoJobsClient:
             resp = self.http.request(
                 "POST", f"/jobs/{op}", body=body, timeout=timeout or defs.CALL_TIMEOUT_S,
                 extra_headers={"Authorization": f"Bearer {self._key}"})
-            if resp.get("reason") != defs.ERR_BAD_KEY:
+            if resp.get("reason") != defs.ERR_BAD_KEY or os.environ.get(KEY_ENV):
                 break
             self._key = None    # first contact creates the key; read it again
         if resp.get("status") != "ok":

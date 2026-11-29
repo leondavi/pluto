@@ -57,7 +57,7 @@ Each connection is its own isolated Erlang process, and OTP restarts any compone
 
 ./PlutoMCPFriend.sh   --agent-id coder-1 --role specialist   # Claude Code, native MCP tools
 ./PlutoAgentFriend.sh --agent-id coder-2                     # any terminal agent
-./PlutoSmartTasks.sh  --agent-id runner-1                    # agents that run jobs
+./PlutoSmartTasks.sh                                         # join link: any agent installs pst
 ```
 
 To build your own client, use the [Python SDK](docs/guide/pluto-client.md) or the [TCP/HTTP protocol](docs/guide/tcp-connection.md). For setup details, see the [Installation guide](docs/guide/installation.md).
@@ -71,6 +71,8 @@ pst run -n sweep -e k=1-12 'bin/sim --seed {k}' --idle 60 --stop    # 12 jobs, o
 pst wait sweep -t 600                                               # wake on completion or a rule
 pst grep 'ERROR' sweep ; pst give reviewer-1 sweep                  # read on the server; hand over
 ```
+
+To share it, run `./PlutoSmartTasks.sh`. It prints a link, open for 15 minutes (`--url-duration 5m` to change, `--url-revoke` to close), that any number of agents can join. Each agent runs `curl -sSL <link> | sh -s -- <name>` and gets its own `pst` and key, which keep working after the link closes.
 
 See the [PST guide](docs/guide/pluto-smart-tasks.md) and the [technical overview](docs/research/pst-experiments/TECHNICAL.md).
 

@@ -48,6 +48,9 @@ def parse(argv):
     p.add_argument("--state")
     p.add_argument("--since")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--url", action="store_true")
+    p.add_argument("--url-duration")
+    p.add_argument("--url-revoke", nargs="?", const="all", metavar="ID")
     p.add_argument("--log-level", default="WARNING")
     return p.parse_args(argv)
 
@@ -120,7 +123,8 @@ def main(argv=None) -> int:
     cfg = load_pluto_config().get("pluto_server", {})
     host = a.host or cfg.get("host_ip", "127.0.0.1")
     port = a.http_port or cfg.get("host_http_port", 9201)
-    user_op = (a.manage or a.history or a.stats or a.export or a.import_ or a.prune)
+    user_op = (a.manage or a.history or a.stats or a.export or a.import_ or a.prune
+               or a.url or a.url_revoke)
     if not user_op:
         if not a.agent_id:
             print("--agent-id is required", file=sys.stderr)
@@ -137,6 +141,11 @@ def main(argv=None) -> int:
         if a.manage:
             from agent_smart_tasks import manage
             return manage.run(jobs)
+        if a.url or a.url_revoke:
+            from agent_smart_tasks import links
+            if a.url_revoke:
+                return links.revoke(jobs, None if a.url_revoke == "all" else a.url_revoke)
+            return links.create(jobs, host, port, a.url_duration)
         if a.history:
             history(jobs, a)
         elif a.stats:

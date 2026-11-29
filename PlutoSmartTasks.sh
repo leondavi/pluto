@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ===========================================================================
 # PlutoSmartTasks.sh — durable job packages over Pluto, for Claude Code and
-# GitHub Copilot CLI. Run without arguments for a short wizard; --help lists
-# every option. Guide: docs/guide/pluto-smart-tasks.md
+# GitHub Copilot CLI. Run without arguments for a join link that agents
+# install pst from; --help lists every option. Guide: docs/guide/pluto-smart-tasks.md
 # ===========================================================================
 
 set -euo pipefail
@@ -28,8 +28,16 @@ usage() {
 PlutoSmartTasks ${VERSION} — jobs with durable output, byte cursors and
 server-side grep, as MCP tools.
 
+Share a join link (also what running it without arguments does):
+  $(basename "$0") --url [--url-duration 5m]   open a link for 15 min (or the
+                                 given seconds/minutes: 300, 90s, 5m, 1h); any
+                                 number of agents install pst from it with
+                                 curl -sSL <link> | sh -s -- <name>
+  $(basename "$0") --url-revoke [id]            close open links now; agents that
+                                 joined keep working
+
 Launch an agent with the tools ready:
-  $(basename "$0")                              short wizard
+  $(basename "$0") --wizard                     short wizard
   $(basename "$0") --agent-id <id> [options] [-- <args for the CLI>]
     --framework claude|copilot   agent CLI (default: claude)
     --with-pluto                 also load the Pluto coordination tools
@@ -117,8 +125,17 @@ agent_id="" framework="" host="" port="" mode="" with_pluto=false
 no_launch=false allow_rename=false
 user_args=() cli_args=()
 
+# No arguments: open a join link.
+[[ $# -gt 0 ]] || set -- --url
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --wizard)   shift ;;
+        --url)      mode=user; user_args+=("$1"); shift ;;
+        --url-duration) need "$@"; mode=user; user_args+=(--url "$1" "$2"); shift 2 ;;
+        --url-revoke)
+            mode=user; user_args+=("$1"); shift
+            if [[ $# -gt 0 && "$1" != -* ]]; then user_args+=("$1"); shift; fi ;;
         --help|-h)  usage; exit 0 ;;
         --version)  echo "PlutoSmartTasks ${VERSION}"; exit 0 ;;
         --agent-id) need "$@"; agent_id="$2"; shift 2 ;;

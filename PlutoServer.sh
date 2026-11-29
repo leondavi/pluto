@@ -448,7 +448,7 @@ cmd_start_foreground() {
     regenerate_vm_args
     setup_epmd_binding
     info "Starting Pluto server (foreground) ..."
-    PLUTO_CONFIG="${CONFIG_FILE}" exec "${REL_DIR}/bin/pluto" foreground
+    PLUTO_CONFIG="${CONFIG_FILE}" PLUTO_SRC_PY="${SCRIPT_DIR}/src_py" exec "${REL_DIR}/bin/pluto" foreground
 }
 
 cmd_start_daemon() {
@@ -485,7 +485,7 @@ cmd_start_daemon() {
     # forget" idiom on macOS and Linux. The Erlang release writes its
     # own logs under ${REL_DIR}/log/, so silencing stdout/stderr here
     # loses nothing.
-    PLUTO_CONFIG="${CONFIG_FILE}" nohup "${REL_DIR}/bin/pluto" daemon \
+    PLUTO_CONFIG="${CONFIG_FILE}" PLUTO_SRC_PY="${SCRIPT_DIR}/src_py" nohup "${REL_DIR}/bin/pluto" daemon \
         </dev/null >/dev/null 2>&1 &
     disown $! 2>/dev/null || true
 

@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pluto — Coordination for AI Agent Teams</title>
+<meta name="description" content="Pluto is an open-source coordination runtime for teams of LLM agents: locks, leases, fencing tokens, deadlock detection, messaging and durable jobs on a fault-tolerant Erlang/OTP core. A laboratory for multi-agent research.">
+<meta property="og:title" content="Pluto — Coordination for AI Agent Teams">
+<meta property="og:description" content="Locks, leases, fencing tokens, messaging and durable jobs for teams of LLM agents. Open research with published runs and data.">
+<meta property="og:image" content="assets/pluto.png">
+<meta name="theme-color" content="#060a16">
+<link rel="icon" href="assets/pluto.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Inter+Tight:wght@600;650;700&family=JetBrains+Mono:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/site.css">
+<link rel="stylesheet" href="css/reader.css">
+<script>
+  try { var t = localStorage.getItem('pluto-theme'); if (t) document.documentElement.setAttribute('data-theme', t); } catch (e) {}
+</script>
+</head>
+<body>
+
+<!-- Icon set: one stroke style, 24px grid -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/><path d="M12 14.5v2"/></symbol>
+  <symbol id="i-token" viewBox="0 0 24 24"><path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3z"/><path d="M9.5 10h5M12 10v5"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></symbol>
+  <symbol id="i-cycle" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-13.7 5.6"/><path d="M4 12a8 8 0 0 1 13.7-5.6"/><path d="M18 3v4h-4M6 21v-4h4"/></symbol>
+  <symbol id="i-msg" viewBox="0 0 24 24"><path d="M4.5 5.5h15a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5v-3.5h-1A1.5 1.5 0 0 1 3 16V7a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M7.5 10h9M7.5 13h6"/></symbol>
+  <symbol id="i-jobs" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="4.5" rx="1.5"/><rect x="3.5" y="10" width="17" height="4.5" rx="1.5"/><rect x="3.5" y="16" width="17" height="4.5" rx="1.5"/><path d="M6.5 6.25h4M6.5 12.25h7M6.5 18.25h2.5"/></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 4v16h16"/><path d="M8 16v-4M12 16V8M16 16v-6"/></symbol>
+  <symbol id="i-log" viewBox="0 0 24 24"><path d="M6 3.5h9l3.5 3.5v13.5H6z"/><path d="M14.5 3.5V7.5h4M9 11h6M9 14h6M9 17h4"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5"/><path d="M6.5 8h11v3a5.5 5.5 0 0 1-11 0z"/><path d="M12 16.5V21"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.6M18.5 14.5a6.5 6.5 0 0 1 3 5.5"/></symbol>
+  <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9.5 3h5M10 3v6L4.8 18.2A2 2 0 0 0 6.5 21h11a2 2 0 0 0 1.7-2.8L14 9V3"/><path d="M7 15h10"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/><path d="M8 7.5h8M8 11h6"/></symbol>
+  <symbol id="i-cap" viewBox="0 0 24 24"><path d="M2.5 9.5L12 5l9.5 4.5L12 14z"/><path d="M6.5 11.5V16c1.5 1.5 3.5 2.2 5.5 2.2s4-.7 5.5-2.2v-4.5"/><path d="M21.5 9.5v5"/></symbol>
+  <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-4.5 1.4-4.5-2.2-6.3-2.7M15 21.5v-3.4a3 3 0 0 0-.8-2.3c2.8-.3 5.8-1.4 5.8-6.2a4.8 4.8 0 0 0-1.3-3.3 4.5 4.5 0 0 0-.1-3.3s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.7 5.4 3 5.4 3a4.5 4.5 0 0 0-.1 3.3A4.8 4.8 0 0 0 4 9.6c0 4.8 3 5.9 5.8 6.2a3 3 0 0 0-.8 2.3v3.4"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-arrow-r" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-arrow-l" viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.8"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5V5.5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="i-step" viewBox="0 0 24 24"><path d="M5 5v14l10-7z"/><path d="M19 5v14"/></symbol>
+  <symbol id="i-restart" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 19V7.5A1.5 1.5 0 0 1 5.5 6H10"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="M8.5 7L3.5 12l5 5M15.5 7l5 5-5 5M13.5 4.5l-3 15"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3.5l9 4.5-9 4.5L3 8z"/><path d="M3 12.5l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.5-3.2 8.2-7.5 9.5-4.3-1.3-7.5-5-7.5-9.5V6z"/><path d="M9 12l2.2 2.2L15.5 10"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="0.8"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 4v16M7 20h10M5 7h14"/><path d="M5 7l-2.5 6a3 3 0 0 0 5 0zM19 7l-2.5 6a3 3 0 0 0 5 0z"/></symbol>
+  <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="7.5" ry="2.5"/><path d="M4.5 5.5v13c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5v-13M4.5 12c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5"/></symbol>
+  <symbol id="i-review" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5.5 5.5M8 10.5l1.8 1.8 3.2-3.3"/></symbol>
+  <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18h6a3.5 3.5 0 0 0 0-7h-5a3.5 3.5 0 0 1 0-7h6"/></symbol>
+  <symbol id="i-rocket" viewBox="0 0 24 24"><path d="M14.5 4.5c3-1.5 5.5-1 5.5-1s.5 2.5-1 5.5l-6 6-4.5-4.5z"/><path d="M8.5 10.5L5 10l-2 2 4.5 1.5M13.5 15.5L14 19l-2 2-1.5-4.5"/><circle cx="15.5" cy="8.5" r="1.3"/></symbol>
+  <symbol id="i-bridge" viewBox="0 0 24 24"><rect x="2.5" y="6" width="7" height="12" rx="1.5"/><rect x="14.5" y="6" width="7" height="12" rx="1.5"/><path d="M9.5 12h5M12 10l2.5 2-2.5 2"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 17a8 8 0 1 1 16 0"/><path d="M12 17l4-5"/><path d="M3 20.5h18"/></symbol>
+  <symbol id="i-orbit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-25 12 12)"/></symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24"><path d="M5 18c0-5 1.5-9 5-11M14 18c0-5 1.5-9 5-11"/><path d="M5 18h4v-4H5zM14 18h4v-4h-4z"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 7V5h11v2M9.5 5v14M7.5 19h4M14 12v-1.5h7V12M17.5 10.5V19M16 19h3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/></symbol>
+  <symbol id="i-orcid" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 10v6.5M8.5 7.4v.2M11.5 16.5V9.5h2.2a3.5 3.5 0 0 1 0 7z"/></symbol>
+</svg>
+
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="#/" aria-label="Pluto home"><img src="assets/pluto.png" alt=""><span>Pluto</span><span class="ver">v0.6.0</span></a>
+    <nav class="nav" id="nav" aria-label="Main">
+      <span class="nav-pill" aria-hidden="true"></span>
+      <a href="#/" data-view="home">Overview</a>
+      <a href="#/multi-agent" data-view="multi-agent">Multi-agent</a>
+      <a href="#/smarttasks" data-view="smarttasks">SmartTasks</a>
+      <a href="#/research" data-view="research">Research</a>
+      <a href="#/papers" data-view="papers">Papers</a>
+      <a href="#/start" data-view="start">Get started</a>
+    </nav>
+    <div class="header-actions">
+      <button class="icon-btn theme-toggle" id="themeToggle" aria-label="Switch colour theme"><svg class="icon sun"><use href="#i-sun"/></svg><svg class="icon moon"><use href="#i-moon"/></svg></button>
+      <a class="icon-btn" href="https://github.com/leondavi/pluto" target="_blank" rel="noopener" aria-label="Pluto on GitHub"><svg class="icon"><use href="#i-github"/></svg></a>
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="Open menu" aria-expanded="false" aria-controls="nav"><svg class="icon"><use href="#i-menu"/></svg></button>
+    </div>
+  </div>
+</header>
+<div class="reader-progress" id="readerProgress" hidden><i></i></div>
+
+<main id="main">
+
+<!-- ================= OVERVIEW ================= -->
+<section class="view" id="view-home" data-title="Pluto — Coordination for AI Agent Teams">
+  <div class="hero">
+    <div class="wrap">
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <a class="badge" href="#/papers/deterministic-primitives"><b>NEW</b> What should LLM agents delegate? Read the SmartTasks study</a>
+          <h1>Coordination for <span class="gradient-text">teams of AI agents</span></h1>
+          <p class="lede">Pluto gives LLM agents the guarantees distributed systems rely on: locks with leases, fencing tokens, deadlock detection, messaging and durable jobs. It runs on a fault-tolerant Erlang/OTP core, and any agent that speaks MCP, a terminal or HTTP can join.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#/start">Start your first experiment <svg class="icon icon-sm"><use href="#i-arrow-r"/></svg></a>
+            <a class="btn btn-ghost" href="#/papers"><svg class="icon icon-sm"><use href="#i-book"/></svg> Read the papers</a>
+          </div>
+          <div class="term" style="max-width:520px">
+            <div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">quick start</span><button class="copy" data-copy="./PlutoInstall.sh&#10;./PlutoServer.sh --daemon&#10;./PlutoMCPFriend.sh --agent-id coder-1 --role specialist"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="p">$ </span>./PlutoInstall.sh
+<span class="p">$ </span>./PlutoServer.sh <span class="k">--daemon</span>   <span class="c"># :9200 TCP · :9202 HTTP</span>
+<span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--role</span> <span class="s">specialist</span></pre>
+          </div>
+        </div>
+        <div class="hero-canvas-wrap" aria-label="Animation: agents around the Pluto server exchange messages and take locks on shared resources" role="img">
+          <canvas id="heroCanvas"></canvas>
+          <div class="hero-legend"><span><i class="dot" style="background:#9a8cff"></i>message</span><span><i class="dot" style="background:#3dd9c1"></i>lock granted</span><span><i class="dot" style="background:#f5b543"></i>waiting in queue</span></div>
+        </div>
+      </div>
+
+      <div class="stats reveal" id="stats">
+        <div class="stat"><div class="num" data-count="1.7" data-dec="1">1.7<small>×</small></div><div class="lbl">faster agent-to-agent hand-offs over peer messaging</div><div class="src">6.0 s vs 10.0 s · n = 5 · Study 1</div></div>
+        <div class="stat"><div class="num" data-count="6" data-dec="0">6<small>×</small></div><div class="lbl">fewer stray processes left behind with SmartTasks</div><div class="src">3 vs 18 of 40 runs · Study 2</div></div>
+        <div class="stat"><div class="num" data-count="23" data-dec="0" data-prefix="−">−23<small>%</small></div><div class="lbl">team cost on the heaviest scientific workloads</div><div class="src">95% CI −32% to −12% · Study 2</div></div>
+        <div class="stat"><div class="num" data-count="134" data-dec="0">134</div><div class="lbl">team runs published with harness, transcripts and analysis</div><div class="src">open data · MIT licence</div></div>
+      </div>
+    </div>
+  </div>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Motivation</span>
+        <h2>Agents now share state.<br>That is a concurrency problem.</h2>
+        <p class="lede">LLM agents edit the same repository, run jobs on the same machine and hand work to each other. Distributed systems solved this decades ago with leases, fencing tokens and deadlock detection. Agents had no access to those guarantees. Pluto brings them to agents as plain tool calls.</p>
+      </div>
+      <div class="grid g3">
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-lock"/></svg></div><h3>Lost updates</h3><p>Two agents read, edit and write the same file. One edit silently disappears.</p><p style="margin-top:14px"><b style="color:var(--text)">Pluto:</b> read/write locks with FIFO fairness and TTL leases.</p></div>
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-token"/></svg></div><h3>Stale writers</h3><p>An agent stalls, its lock expires, a teammate takes over, and the first agent then writes anyway.</p><p style="margin-top:14px"><b style="color:var(--text)">Pluto:</b> monotonic fencing tokens reject the late write.</p></div>
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-cycle"/></svg></div><h3>Stuck teams</h3><p>An agent crashes while holding a lock, or two agents wait on each other forever.</p><p style="margin-top:14px"><b style="color:var(--text)">Pluto:</b> heartbeats free a silent agent's locks; deadlock detection picks a victim.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">What Pluto brings</span>
+        <h2>Infrastructure around the reasoning, not instead of it</h2>
+        <p class="lede">Pluto does not plan or assign work. That stays with the agents. It provides the substrate that lets several of them work on shared state safely and measurably.</p>
+      </div>
+      <div class="grid g3">
+        <div class="card card-hover feature-card reveal"><div class="icon-tile"><svg class="icon"><use href="#i-shield"/></svg></div><h3>Safe shared state</h3><p>Read/write locks with FIFO fairness and TTL leases. Fencing tokens reject writes from an agent whose lock has expired.</p><div class="tag">pluto_lock_acquire · renew · release</div></div>
+        <div class="card card-hover feature-card reveal"><div class="icon-tile"><svg class="icon"><use href="#i-pulse"/></svg></div><h3>Self-healing teams</h3><p>Heartbeats release the locks of agents that go silent. Deadlock detection breaks circular waits by choosing a victim.</p><div class="tag">heartbeat · wait-for graph</div></div>
+        <div class="card card-hover feature-card reveal"><div class="icon-tile"><svg class="icon"><use href="#i-plug"/></svg></div><h3>Agent-native interface</h3><p>Every primitive is a plain tool call. Agents need no shared runtime, language or vendor.</p><div class="tag">MCP · PTY · TCP · HTTP</div></div>
+        <div class="card card-hover feature-card reveal"><div class="icon-tile"><svg class="icon"><use href="#i-msg"/></svg></div><h3>Messaging and tasks</h3><p>Direct messages, broadcast, topic pub/sub, an agent registry, and task assignment and tracking. Messages can be pushed to idle agents.</p><div class="tag">pluto_send · broadcast · task_assign</div></div>
+        <div class="card card-hover feature-card reveal"><div class="icon-tile"><svg class="icon"><use href="#i-jobs"/></svg></div><h3>Durable jobs</h3><p>With PlutoSmartTasks the server owns the processes agents launch, applies their rules, and wakes them only when needed.</p><div class="tag">pst run · wait · grep · give</div></div>
+        <div class="card card-hover feature-card reveal"><div class="icon-tile"><svg class="icon"><use href="#i-log"/></svg></div><h3>Measurable coordination</h3><p>A timestamped event log records every operation, so team behaviour can be studied from ground truth, not agent self-reports.</p><div class="tag">/events · event_history</div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Architecture</span>
+        <h2>One isolated process per connection, supervised by OTP</h2>
+        <p class="lede">Select a component to see what it does. If a component fails, OTP restarts it. SmartTasks runs under its own supervisor, so a failing job can never take down locks or messaging.</p>
+      </div>
+      <div class="arch reveal">
+        <div class="card" style="padding:16px"><svg class="arch-svg" id="archSvg" viewBox="0 0 760 470" role="group" aria-label="Pluto architecture diagram"></svg></div>
+        <div class="card arch-detail" id="archDetail" aria-live="polite"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Connect any agent</span>
+        <h2>Four ways in</h2>
+      </div>
+      <div class="grid g4">
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-plug"/></svg></div><h3>MCP adapter</h3><p>Claude Code gets Pluto as native tools. The adapter renews locks and applies the agent's role on its first turn.</p><p class="small" style="margin-top:14px"><code>PlutoMCPFriend.sh</code></p></div>
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-terminal"/></svg></div><h3>Terminal wrapper</h3><p>Wraps any terminal agent in a PTY proxy and types coordination messages when the agent is idle.</p><p class="small" style="margin-top:14px"><code>PlutoAgentFriend.sh</code></p></div>
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-jobs"/></svg></div><h3>SmartTasks</h3><p>One shell command, <code>pst</code>, turns every launched process into a durable job. Share a join link with any agent.</p><p class="small" style="margin-top:14px"><code>PlutoSmartTasks.sh</code></p></div>
+        <div class="card card-hover reveal"><div class="icon-tile"><svg class="icon"><use href="#i-code"/></svg></div><h3>SDK and protocol</h3><p>Newline-delimited JSON over TCP, or HTTP. A Python SDK wraps both for custom agents and harnesses.</p><p class="small" style="margin-top:14px"><code>pluto_client</code></p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-tight">
+    <div class="wrap">
+      <div class="cta-band reveal">
+        <span class="eyebrow">For researchers and builders</span>
+        <h2>Run your first multi-agent experiment today</h2>
+        <p class="lede">A guided path from installation to a study you can publish: two agents, one shared resource, measured from the server's own log.</p>
+        <div class="hero-actions" style="justify-content:center"><a class="btn btn-primary" href="#/start">Open the guide <svg class="icon icon-sm"><use href="#i-arrow-r"/></svg></a><a class="btn btn-ghost" href="#/research">See the results</a></div>
+      </div>
+    </div>
+  </section>
+</section>
+
+<!-- ================= MULTI-AGENT ================= -->
+<section class="view" id="view-multi-agent" data-title="Multi-agent coordination — Pluto">
+  <section class="section" style="padding-top:72px">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Multi-agent by design</span>
+        <h1 style="font-size:clamp(36px,5vw,60px)">Every agent is a peer with its own identity</h1>
+        <p class="lede">In Pluto, each agent is an independent process. Agents message each other directly, not through one orchestrator's context window, and the server enforces the rules of shared state. The orchestrator plans; it is not a router.</p>
+      </div>
+      <div class="split reveal">
+        <div class="card" style="padding:20px"><svg id="topoSvg" viewBox="0 0 560 300" style="width:100%;height:auto;display:block" role="img" aria-label="Two topologies: a hub where every hand-off passes through the orchestrator, and a mesh where agents talk directly while Pluto holds shared state"></svg></div>
+        <div>
+          <ul class="checklist">
+            <li><svg class="icon"><use href="#i-check"/></svg><span><b>Peer hand-offs.</b> A hand-off is one tool call by the sender and a wake-up of the receiver. In Study 1 that was 6.0 s per hand-off against 10.0 s through an orchestrator, and five times more predictable.</span></li>
+            <li><svg class="icon"><use href="#i-check"/></svg><span><b>Primitives, not improvisation.</b> When coordination is hard, a ready-made primitive saves more than resident agents cost. On the stale-lease scenario Pluto teams finished in 134 s against 236 s, for less money.</span></li>
+            <li><svg class="icon"><use href="#i-check"/></svg><span><b>Honest trade-offs.</b> Resident agents re-read their context, so Pluto teams use more tokens. Prompt caching narrows the money gap, and push delivery removes idle polling.</span></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Coordination playground</span>
+        <h2>Watch the primitives work</h2>
+        <p class="lede">Each scenario replays the protocol between four agents and the server, step by step. The log on the right shows the operations an agent would make.</p>
+      </div>
+      <div class="seg reveal" role="tablist" id="pgTabs" style="margin-bottom:16px">
+        <button role="tab" data-sc="contention" aria-selected="true"><svg class="icon icon-sm"><use href="#i-lock"/></svg>Lock contention</button>
+        <button role="tab" data-sc="fencing"><svg class="icon icon-sm"><use href="#i-token"/></svg>Stale lease</button>
+        <button role="tab" data-sc="deadlock"><svg class="icon icon-sm"><use href="#i-cycle"/></svg>Deadlock</button>
+        <button role="tab" data-sc="relay"><svg class="icon icon-sm"><use href="#i-msg"/></svg>Ring relay</button>
+        <button role="tab" data-sc="crash"><svg class="icon icon-sm"><use href="#i-pulse"/></svg>Crash recovery</button>
+      </div>
+      <div class="pg reveal">
+        <div class="pg-stage">
+          <svg id="pgSvg" viewBox="0 0 640 430" role="img" aria-label="Animated coordination scenario"></svg>
+          <p class="pg-caption" id="pgCaption" aria-live="polite"></p>
+        </div>
+        <div class="pg-side">
+          <div class="pg-controls">
+            <button class="icon-btn" id="pgPlay" aria-label="Pause"><svg class="icon"><use href="#i-pause"/></svg></button>
+            <button class="icon-btn" id="pgStep" aria-label="Next step"><svg class="icon"><use href="#i-step"/></svg></button>
+            <button class="icon-btn" id="pgRestart" aria-label="Restart"><svg class="icon"><use href="#i-restart"/></svg></button>
+            <div class="pg-progress"><i id="pgBar"></i></div>
+          </div>
+          <div class="pg-log" id="pgLog" aria-label="Protocol log"></div>
+          <div class="pg-metrics" id="pgMetrics"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Role library</span>
+        <h2>Narrow roles that compose into a team</h2>
+        <p class="lede">Each role is a system prompt with a single responsibility. Load one with <code>--role &lt;name&gt;</code>. Every task carries a verification hint another role can run.</p>
+      </div>
+      <div class="roles reveal">
+        <div class="role-list" role="tablist" id="roleList"></div>
+        <div class="card role-panel" id="rolePanel" aria-live="polite"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="split wide-right">
+        <div class="section-head reveal" style="margin:0">
+          <span class="eyebrow">Push, not poll</span>
+          <h2>Agents should not pay to wait</h2>
+          <p class="lede">Every "anything new?" check is a model turn that re-reads the whole conversation. Since v0.4.0, a background adapter watches the inbox without spending a turn and wakes the agent only when work has arrived.</p>
+          <a class="btn btn-ghost btn-sm" href="#/papers/push-not-poll" style="width:fit-content">Read the article <svg class="icon icon-sm"><use href="#i-arrow-r"/></svg></a>
+        </div>
+        <div class="card reveal" style="padding:20px"><svg id="pushSvg" viewBox="0 0 600 300" style="width:100%;height:auto;display:block" role="img" aria-label="Push delivery sequence: Pluto detects a message, the adapter notifies the session, the agent calls receive, Pluto returns the messages"></svg></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Tool reference</span>
+        <h2>The primitives, as agents see them</h2>
+      </div>
+      <div class="table-wrap reveal">
+        <table class="table-clean">
+          <thead><tr><th>Area</th><th>MCP tools</th><th>What it guarantees</th></tr></thead>
+          <tbody>
+            <tr><td>Locks</td><td><code>pluto_lock_acquire</code> <code>pluto_lock_renew</code> <code>pluto_lock_release</code> <code>pluto_lock_info</code> <code>pluto_list_locks</code></td><td>Exclusive write or shared read access, FIFO queue, TTL lease, fencing token on every grant</td></tr>
+            <tr><td>Messaging</td><td><code>pluto_send</code> <code>pluto_broadcast</code> <code>pluto_publish</code> <code>pluto_subscribe</code> <code>pluto_recv</code></td><td>Direct, broadcast and topic delivery; inbox survives until read</td></tr>
+            <tr><td>Waiting</td><td><code>pluto_wait_for_messages</code> <code>pluto_inbox_watch</code> <code>pluto_set_delivery_mode</code></td><td>Block on the inbox, or let the adapter push a wake-up into the session</td></tr>
+            <tr><td>Presence</td><td><code>pluto_list_agents</code> <code>pluto_find_agents</code> <code>pluto_set_status</code></td><td>Registry of who is connected, their role and status; heartbeats detect silence</td></tr>
+            <tr><td>Tasks</td><td><code>pluto_task_assign</code> <code>pluto_task_update</code> <code>pluto_task_list</code></td><td>Server-side record of who owns which task and its state</td></tr>
+            <tr><td>Durability</td><td><code>pluto_snapshot_self</code> <code>pluto_restore_from_snapshot</code></td><td>An agent can save its coordination state and resume in a later session</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</section>
+
+<!-- ================= SMARTTASKS ================= -->
+<section class="view" id="view-smarttasks" data-title="PlutoSmartTasks — Pluto">
+  <section class="section" style="padding-top:72px">
+    <div class="wrap">
+      <div class="split">
+        <div class="section-head reveal" style="margin:0">
+          <span class="eyebrow">PlutoSmartTasks · PST</span>
+          <h1 style="font-size:clamp(36px,5vw,60px)">Durable jobs for agents that run things</h1>
+          <p class="lede">Agents increasingly run work: test suites, parameter sweeps, simulations. PST turns every process an agent launches into a job the server owns. The server keeps the full output, applies the agent's rules while it does other work, and wakes it only when something needs it. Jobs survive the session and can be handed to a teammate.</p>
+          <div class="hero-actions"><a class="btn btn-primary" href="#/papers/deterministic-primitives">Read the study <svg class="icon icon-sm"><use href="#i-arrow-r"/></svg></a><a class="btn btn-ghost" href="https://github.com/leondavi/pluto/blob/master/docs/guide/pluto-smart-tasks.md" target="_blank" rel="noopener">PST guide <svg class="icon icon-sm"><use href="#i-ext"/></svg></a></div>
+        </div>
+        <div class="term reveal">
+          <div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">pst</span><button class="copy" data-copy="pst run -n sweep -e k=1-12 'bin/sim --seed {k}' --idle 60 --stop&#10;pst wait sweep -t 600&#10;pst grep 'ERROR' sweep ; pst give reviewer-1 sweep"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="c"># 12 jobs, one command, a rule attached at launch</span>
+<span class="p">$ </span>pst run <span class="k">-n</span> <span class="s">sweep</span> <span class="k">-e</span> <span class="s">k=1-12</span> <span class="s">'bin/sim --seed {k}'</span> <span class="k">--idle</span> <span class="o">60</span> <span class="k">--stop</span>
+
+<span class="c"># sleep until the jobs end or a rule fires</span>
+<span class="p">$ </span>pst wait <span class="s">sweep</span> <span class="k">-t</span> <span class="o">600</span>
+
+<span class="c"># read on the server, then hand the work over</span>
+<span class="p">$ </span>pst grep <span class="s">'ERROR'</span> sweep ; pst give <span class="s">reviewer-1</span> sweep
+
+<span class="c"># share: any agent joins with its own pst and key</span>
+<span class="p">$ </span>./PlutoSmartTasks.sh            <span class="c"># prints a 15-minute join link</span></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Interactive</span>
+        <h2>Supervision without paying for every look</h2>
+        <p class="lede">An illustration of the mechanism. Twelve simulated jobs share a slot limit; a standing rule stops runs that go unstable. Compare the model steps an agent spends checking in with a shell loop against waking only on events.</p>
+      </div>
+      <div class="jobs reveal">
+        <div class="jobs-main">
+          <div class="jobs-cmd" id="jobsCmd"></div>
+          <div class="jobs-grid" id="jobsGrid"></div>
+          <div class="jobs-controls">
+            <button class="btn btn-primary btn-sm" id="jobsRun"><svg class="icon icon-sm"><use href="#i-play"/></svg>Run sweep</button>
+            <label class="slider">--slot cpu:<b id="slotVal">4</b><input type="range" id="slotRange" min="1" max="8" value="4" aria-label="Concurrent job slots"></label>
+            <label class="slider">poll every <b id="pollVal">10</b> s<input type="range" id="pollRange" min="5" max="30" step="5" value="10" aria-label="Polling interval without PST"></label>
+          </div>
+        </div>
+        <div class="jobs-side">
+          <div class="pg-controls"><b style="font-size:14px">Server notices</b><span class="spacer"></span><span class="small muted" id="jobsClock">t = 0 s</span></div>
+          <div class="pg-log" id="jobsLog"></div>
+          <div class="compare">
+            <div><b id="stepsShell">0</b><span>model steps · shell loop</span></div>
+            <div class="with"><b id="stepsPst">0</b><span>model steps · pst wait</span></div>
+          </div>
+        </div>
+      </div>
+      <p class="small muted reveal" style="margin-top:12px">Illustrative simulation: durations and faults are random. Measured results are below.</p>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Job lifecycle</span>
+        <h2>Every job has an owner and a known end</h2>
+      </div>
+      <div class="grid g2">
+        <div class="card lifecycle reveal"><svg id="lcSvg" viewBox="0 0 560 300" role="img" aria-label="Job lifecycle: queued, starting, running and paused, then succeeded, failed, cancelled, signaled, timed out or output limit; plus orphaned and lost"></svg></div>
+        <div class="rules-grid reveal" style="grid-template-columns:1fr">
+          <div class="rule"><span class="n">IF</span><div><b>A line matches</b><span><code>--on 'PATTERN {field}'</code> captures fields; <code>--where 'loss &gt; prev * 1.5'</code> adds arithmetic conditions.</span></div></div>
+          <div class="rule"><span class="n">IF</span><div><b>Output stops or a pattern goes missing</b><span><code>--idle S</code> and <code>--absent S</code> catch hung and silent runs.</span></div></div>
+          <div class="rule"><span class="n">DO</span><div><b>Act without the agent</b><span><code>--stop</code>, <code>--pause</code>, <code>--input</code>, <code>--append FILE</code>, or <code>--tell</code> to wake the agent with a notice.</span></div></div>
+          <div class="rule"><span class="n">AND</span><div><b>Order, limit and lock across agents</b><span><code>--slot NAME:N</code> semaphore, <code>--after JOBS</code> barrier, <code>--lock RES</code> uses Pluto's lock.</span></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Measured · Study 2</span>
+        <h2>Delegation pays when the supervised work is large</h2>
+        <p class="lede">Four-agent Claude Sonnet teams, five blind scientific tasks, eight paired runs per task, a pre-registered decision rule and an independent audit. Pooled over all tasks the result is inconclusive; task by task, cost moves strongly and in opposite directions.</p>
+      </div>
+      <div class="grid g2">
+        <div class="card chart-card reveal">
+          <div class="chart-head"><div><h3>Cost with PST ÷ without</h3><p>Geometric mean of 8 paired ratios, 95% interval. Below 1 is cheaper.</p></div></div>
+          <div class="chart" id="chForest"></div>
+          <div class="chart-foot"><span>Tasks ordered by programs' total running time, heaviest first.</span><button data-table="chForest">Show table</button></div>
+        </div>
+        <div class="card chart-card reveal">
+          <div class="chart-head"><div><h3>Runs that left stray processes</h3><p>Out of 8 runs per task; the harness had to kill what remained.</p></div><div class="legend"><span><i style="background:var(--c-base)"></i>Without PST</span><span><i style="background:var(--c-pluto)"></i>With PST</span></div></div>
+          <div class="chart" id="chStray"></div>
+          <div class="chart-foot"><span>Total: 18 of 40 without, 3 of 40 with.</span><button data-table="chStray">Show table</button></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</section>
+
+<!-- ================= RESEARCH ================= -->
+<section class="view" id="view-research" data-title="Research — Pluto">
+  <section class="section" style="padding-top:72px">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Research</span>
+        <h1 style="font-size:clamp(36px,5vw,60px)">A laboratory for multi-agent LLM systems</h1>
+        <p class="lede">Because every coordination step passes through the server and is logged with a timestamp, Pluto makes team behaviour measurable. Each study publishes its harness, raw runs and analysis, so results can be checked and extended.</p>
+      </div>
+      <div class="grid g4 reveal" style="margin-bottom:8px">
+        <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-target"/></svg></div><div><b>Pre-registered</b><span>Decision rules fixed before the first run.</span></div></div>
+        <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-scale"/></svg></div><div><b>Paired and interleaved</b><span>Same seed per pair, order randomised.</span></div></div>
+        <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-eye"/></svg></div><div><b>Measured, not reported</b><span>Latency and correctness from server logs.</span></div></div>
+        <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-db"/></svg></div><div><b>Open data</b><span>Runs, transcripts and scripts in the repo.</span></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap study">
+      <div class="study-head reveal">
+        <div class="section-head" style="margin:0">
+          <span class="eyebrow">Study 1 · October 2026</span>
+          <h2>Native subagents vs. Pluto in a four-worker team</h2>
+          <p class="lede">Four scenarios isolate one property each: hand-off latency (S1 ring relay), mutual exclusion (S2 contention), fencing against a stale lease holder (S3), and dynamic fan-out (S4). 40 runs, Claude Sonnet 5, n = 5 per cell.</p>
+        </div>
+        <div class="study-meta"><span class="pill"><svg class="icon"><use href="#i-flask"/></svg>40 runs</span><a class="pill" href="https://github.com/leondavi/pluto/blob/master/docs/research/subagents-vs-pluto-communication.md" target="_blank" rel="noopener"><svg class="icon"><use href="#i-log"/></svg>Report</a><a class="pill" href="https://github.com/leondavi/pluto/tree/master/docs/research/data/subagents-vs-pluto" target="_blank" rel="noopener"><svg class="icon"><use href="#i-db"/></svg>Raw data</a></div>
+      </div>
+      <div class="card chart-card reveal">
+        <div class="chart-head">
+          <div class="seg" role="tablist" id="s1Metric">
+            <button role="tab" data-m="wall" aria-selected="true">Wall time</button>
+            <button role="tab" data-m="span">Task span</button>
+            <button role="tab" data-m="tokens">Tokens</button>
+            <button role="tab" data-m="cost">Cost</button>
+            <button role="tab" data-m="calls">Coordination calls</button>
+          </div>
+          <div class="legend"><span><i style="background:var(--c-base)"></i>Native subagents</span><span><i style="background:var(--c-pluto)"></i>Pluto</span></div>
+        </div>
+        <div class="chart" id="chS1"></div>
+        <div class="chart-foot"><span id="s1Note">Mean ± sd over 5 runs. Lower is better.</span><button data-table="chS1">Show table</button></div>
+      </div>
+      <div class="grid g2">
+        <div class="card chart-card reveal">
+          <div class="chart-head"><div><h3>More tokens, much less extra money</h3><p>Pluto ÷ subagents, per scenario. Resident agents re-read a stable prefix that is billed as cache reads.</p></div><div class="legend"><span><i style="background:var(--muted)"></i>Tokens</span><span><i style="background:var(--c-pluto)"></i>Cost</span></div></div>
+          <div class="chart" id="chMult"></div>
+          <div class="chart-foot"><span>Cache-read share: 96–98% for Pluto, 87–93% for subagents.</span><button data-table="chMult">Show table</button></div>
+        </div>
+        <div class="callouts reveal" style="align-content:start">
+          <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-msg"/></svg></div><div><b>H1 held: faster hand-offs</b><span>Peer messaging handed off in 6.0 ± 0.7 s against 10.0 ± 2.5 s, with a task-span sd of 4 s against 20 s.</span></div></div>
+          <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-gauge"/></svg></div><div><b>H2 held: more tokens</b><span>1.6× to 7× the tokens, but only 0.9× to 3.0× the cost, because of prompt caching.</span></div></div>
+          <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-shield"/></svg></div><div><b>H3 refuted for correctness</b><span>Subagent teams improvised filesystem locks and fencing in every run. The differences were delay and cost.</span></div></div>
+          <div class="callout"><div class="icon-tile"><svg class="icon"><use href="#i-review"/></svg></div><div><b>Found and fixed three defects</b><span>The experiment uncovered queued-lock delivery bugs, fixed in v0.5.1.</span></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap study">
+      <div class="study-head reveal">
+        <div class="section-head" style="margin:0">
+          <span class="eyebrow">Study 2 · November 2026</span>
+          <h2>Deterministic primitives for supervising jobs</h2>
+          <p class="lede">80 pre-registered team runs plus 14 reruns on five blind scientific tasks, independently audited. On the heaviest workloads PST was about a quarter cheaper; on the lightest, a quarter to a third more expensive; it left far fewer stray processes.</p>
+        </div>
+        <div class="study-meta"><span class="pill"><svg class="icon"><use href="#i-flask"/></svg>94 runs</span><a class="pill" href="#/smarttasks"><svg class="icon"><use href="#i-chart"/></svg>Charts</a><a class="pill" href="#/papers/deterministic-primitives"><svg class="icon"><use href="#i-book"/></svg>Paper</a></div>
+      </div>
+      <div class="card chart-card reveal">
+        <div class="chart-head"><div><h3>Cost with PST ÷ without, per task</h3><p>Geometric mean of 8 paired ratios with 95% interval. Blue: cheaper with PST; red: costlier; grey: interval includes 1.</p></div></div>
+        <div class="chart" id="chForest2"></div>
+        <div class="chart-foot"><span>Pre-registered pooled decision: inconclusive (load-dependent).</span><a href="https://github.com/leondavi/pluto/tree/master/docs/research/pst-experiments" target="_blank" rel="noopener">Runs and transcripts</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap study">
+      <div class="study-head reveal">
+        <div class="section-head" style="margin:0">
+          <span class="eyebrow">Study 3 · April 2026</span>
+          <h2>Team vs. solo on a logistics toolkit</h2>
+          <p class="lede">Five setups built a pure-Python planner with three NP-hard engines. Teams matched the strongest solo model's pass rate at roughly three times the wall time, and the Haiku team's reviewer flagged an objective-collapse bug that a fully passing suite missed.</p>
+        </div>
+        <div class="study-meta"><span class="pill"><svg class="icon"><use href="#i-users"/></svg>5 setups</span><a class="pill" href="#/papers/self-aware-benchmarks"><svg class="icon"><use href="#i-book"/></svg>Paper</a></div>
+      </div>
+      <div class="card chart-card reveal">
+        <div class="chart-head"><div><h3>LLM wall time and tests passed</h3><p>One run, 2026-04-24. Bar length is wall time; the badge shows tests passed out of 17 and the trade-off test.</p></div><div class="legend"><span><i style="background:var(--c-pluto)"></i>Pluto team</span><span><i style="background:var(--c-base)"></i>Solo model</span></div></div>
+        <div class="chart" id="chSolo"></div>
+        <div class="chart-foot"><span>Single domain, single run, one vendor: read as a case study.</span><button data-table="chSolo">Show table</button></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap study">
+      <div class="study-head reveal">
+        <div class="section-head" style="margin:0">
+          <span class="eyebrow">Study 4 · May 2026</span>
+          <h2>The per-message tax</h2>
+          <p class="lede">Every token Pluto injects into an agent's terminal is billed. Measured with tiktoken (cl100k_base), five mechanical changes cut the scaffolding without touching meaning.</p>
+        </div>
+        <div class="study-meta"><a class="pill" href="#/papers/per-message-tax"><svg class="icon"><use href="#i-book"/></svg>Paper</a></div>
+      </div>
+      <div class="card chart-card reveal">
+        <div class="chart-head"><div><h3>Tokens before and after</h3><p>Per message (first four rows) and one-shot guide overhead (last two).</p></div><div class="legend"><span><i style="background:var(--c-base)"></i>Before</span><span><i style="background:var(--c-pluto)"></i>After</span></div></div>
+        <div class="chart" id="chTax"></div>
+        <div class="chart-foot"><span>2,000–5,000 tokens saved per coordinated session in practice.</span><button data-table="chTax">Show table</button></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">In progress and open</span>
+        <h2>Where the research goes next</h2>
+      </div>
+      <div class="grid g3">
+        <div class="card reveal"><span class="pill live" style="margin-bottom:14px"><svg class="icon"><use href="#i-clock"/></svg>Running</span><h3>Teams on NP-hard problems</h3><p>Solo agents, subagent teams and Pluto teams against a deadline on TSPLIB pr1002, DIMACS DSJC250.5, G-set G1 and brock400_2.</p></div>
+        <div class="card reveal"><span class="pill" style="margin-bottom:14px"><svg class="icon"><use href="#i-route"/></svg>Open</span><h3>Topology as a variable</h3><p>Star, mesh and hierarchical communication, with an analytical model of hand-off latency and idle-agent token cost.</p></div>
+        <div class="card reveal"><span class="pill" style="margin-bottom:14px"><svg class="icon"><use href="#i-layers"/></svg>Open</span><h3>Ablations and mixed teams</h3><p>Remove one primitive at a time; mix cheap and strong models; run teams across hosts.</p></div>
+      </div>
+    </div>
+  </section>
+</section>
+
+<!-- ================= PAPERS ================= -->
+<section class="view" id="view-papers" data-title="Papers — Pluto">
+  <section class="section" style="padding-top:72px">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Papers and articles</span>
+        <h1 style="font-size:clamp(36px,5vw,60px)">Read the research in full</h1>
+        <p class="lede">Study reports and essays by David Leon on coordination, cost and evaluation in multi-agent LLM systems. Every piece is reproduced here in a clean reading view, with its tables rebuilt for the web.</p>
+      </div>
+      <div class="papers-grid" id="papersGrid"></div>
+      <div class="grid g2" style="margin-top:56px">
+        <div class="card reveal">
+          <div class="icon-tile"><svg class="icon"><use href="#i-quote"/></svg></div>
+          <h3>Cite Pluto</h3>
+          <p style="margin-bottom:14px">If you use Pluto in academic work, please cite the software.</p>
+          <div class="cite-box" id="bibtex"><button class="copy" data-copy-from="bibtexText"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button><pre id="bibtexText" style="margin:0;white-space:pre">@software{leon_pluto,
+  author  = {Leon, David},
+  title   = {Pluto: A coordination and messaging
+             server for AI agents},
+  url     = {https://github.com/leondavi/pluto},
+  version = {0.6.0},
+  year    = {2026}
+}</pre></div>
+        </div>
+        <div class="card reveal">
+          <div class="icon-tile"><svg class="icon"><use href="#i-cap"/></svg></div>
+          <h3>Supervise a thesis on Pluto</h3>
+          <p>An MSc proposal uses Pluto as a laboratory for LLM agent teams working on network-design problems, with conditions, metrics, an analytical model and a 12-month plan.</p>
+          <p style="margin-top:16px;display:flex;gap:16px;flex-wrap:wrap"><a href="https://github.com/leondavi/pluto/blob/master/docs/research/msc-proposal-agent-swarms-network-design.md" target="_blank" rel="noopener">Read the proposal</a><a href="https://orcid.org/0000-0001-8036-9964" target="_blank" rel="noopener">Author ORCID</a></p>
+        </div>
+      </div>
+    </div>
+  </section>
+</section>
+
+<!-- ================= READER ================= -->
+<section class="view" id="view-reader" data-title="Pluto">
+  <div class="wrap reader" id="reader"></div>
+</section>
+
+<!-- ================= START ================= -->
+<section class="view" id="view-start" data-title="Get started — Pluto">
+  <section class="section" style="padding-top:72px">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Get started</span>
+        <h1 style="font-size:clamp(36px,5vw,60px)">From zero to your first multi-agent study</h1>
+        <p class="lede">About thirty minutes on macOS or Linux. You will run a Pluto server, connect two agents, watch them coordinate, and turn the run into an experiment you can repeat and share.</p>
+      </div>
+      <div class="steps">
+        <div class="step reveal"><div class="step-n">1</div><div class="step-body">
+          <h3>Install</h3>
+          <p>The installer checks for Erlang/OTP, rebar3 and Python 3.10+, installs what is missing, and builds the server.</p>
+          <div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">shell</span><button class="copy" data-copy="git clone https://github.com/leondavi/pluto.git&#10;cd pluto&#10;./PlutoInstall.sh"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="p">$ </span>git clone https://github.com/leondavi/pluto.git
+<span class="p">$ </span>cd pluto
+<span class="p">$ </span>./PlutoInstall.sh</pre></div>
+        </div></div>
+        <div class="step reveal"><div class="step-n">2</div><div class="step-body">
+          <h3>Start the server</h3>
+          <p>Run it as a daemon on localhost. Ports come from <code>config/pluto_config.json</code>.</p>
+          <div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">shell</span><button class="copy" data-copy="./PlutoServer.sh --daemon&#10;./PlutoClient.sh ping&#10;curl -s http://127.0.0.1:9202/health"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="p">$ </span>./PlutoServer.sh <span class="k">--daemon</span>
+<span class="p">$ </span>./PlutoClient.sh ping
+<span class="p">$ </span>curl -s http://127.0.0.1:9202/health</pre></div>
+          <div class="expect"><svg class="icon"><use href="#i-check"/></svg><span>The health check answers with the server version (0.6.0). <code>./PlutoServer.sh --status</code> shows the same.</span></div>
+        </div></div>
+        <div class="step reveal"><div class="step-n">3</div><div class="step-body">
+          <h3>Connect two agents</h3>
+          <p>Open two terminals. Give each agent an identity and a role from the role library.</p>
+          <div class="alt-tabs" data-alt>
+            <div class="seg" role="tablist"><button role="tab" aria-selected="true" data-alt-btn="claude">Claude Code (MCP)</button><button role="tab" data-alt-btn="other">Any terminal agent</button><button role="tab" data-alt-btn="sdk">Python SDK</button></div>
+            <div class="alt-panel on" data-alt-panel="claude"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">two terminals</span><button class="copy" data-copy="./PlutoMCPFriend.sh --agent-id orchestrator-1 --role orchestrator&#10;./PlutoMCPFriend.sh --agent-id coder-1 --role specialist"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="c"># terminal A</span>
+<span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">orchestrator-1</span> <span class="k">--role</span> <span class="s">orchestrator</span>
+<span class="c"># terminal B</span>
+<span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--role</span> <span class="s">specialist</span></pre></div></div>
+            <div class="alt-panel" data-alt-panel="other"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">two terminals</span><button class="copy" data-copy="./PlutoAgentFriend.sh --agent-id orchestrator-1 --framework copilot --role orchestrator&#10;./PlutoAgentFriend.sh --agent-id coder-1 --framework copilot --role specialist"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="c"># wraps Copilot CLI, Aider, Cursor or a custom CLI in a PTY proxy</span>
+<span class="p">$ </span>./PlutoAgentFriend.sh <span class="k">--agent-id</span> <span class="s">orchestrator-1</span> <span class="k">--framework</span> <span class="s">copilot</span> <span class="k">--role</span> <span class="s">orchestrator</span>
+<span class="p">$ </span>./PlutoAgentFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--framework</span> <span class="s">copilot</span> <span class="k">--role</span> <span class="s">specialist</span></pre></div></div>
+            <div class="alt-panel" data-alt-panel="sdk"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">agent.py</span><button class="copy" data-copy-from="sdkCode"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre id="sdkCode"><span class="k">from</span> pluto_client <span class="k">import</span> PlutoClient
+
+<span class="k">with</span> PlutoClient(host=<span class="s">"127.0.0.1"</span>, port=<span class="o">9200</span>, agent_id=<span class="s">"coder-1"</span>) <span class="k">as</span> c:
+    ref = c.acquire(<span class="s">"file:/repo/src/main.py"</span>, ttl_ms=<span class="o">30000</span>)
+    <span class="c"># ... edit the file ...</span>
+    c.release(ref)
+    c.send(<span class="s">"orchestrator-1"</span>, {<span class="s">"type"</span>: <span class="s">"done"</span>, <span class="s">"file"</span>: <span class="s">"main.py"</span>})</pre></div></div>
+          </div>
+          <div class="expect"><svg class="icon"><use href="#i-check"/></svg><span><code>curl -s http://127.0.0.1:9202/agents</code> lists both agents.</span></div>
+        </div></div>
+        <div class="step reveal"><div class="step-n">4</div><div class="step-body">
+          <h3>Give the team a task</h3>
+          <p>Address the orchestrator. It splits the work, assigns tasks over Pluto, and both agents take locks before they write.</p>
+          <div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">prompt to orchestrator-1</span><button class="copy" data-copy-from="taskPrompt"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre id="taskPrompt" style="white-space:pre-wrap">Add input validation and unit tests to src/parser.py. Split the work with coder-1:
+you write the tests, coder-1 implements the validation. Take a write lock on any
+file before you change it, and send me a done message when each part is finished.</pre></div>
+        </div></div>
+        <div class="step reveal"><div class="step-n">5</div><div class="step-body">
+          <h3>Observe and measure</h3>
+          <p>The server records every operation with a timestamp. Use it as ground truth: hand-off latency, lock wait time, messages per task.</p>
+          <div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">shell</span><button class="copy" data-copy="curl -s http://127.0.0.1:9202/locks&#10;curl -s 'http://127.0.0.1:9202/events?since_token=0&amp;limit=50'"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="p">$ </span>curl -s http://127.0.0.1:9202/locks                       <span class="c"># who holds what</span>
+<span class="p">$ </span>curl -s <span class="s">'http://127.0.0.1:9202/events?since_token=0&amp;limit=50'</span>  <span class="c"># event log</span></pre></div>
+        </div></div>
+        <div class="step reveal"><div class="step-n">6</div><div class="step-body">
+          <h3>Turn it into a study</h3>
+          <p>The rules the Pluto studies follow, so your results hold up to review:</p>
+          <div class="rules-grid">
+            <div class="rule"><span class="n">01</span><div><b>One question, one difference</b><span>Two arms that differ only in what you test, with identical task text.</span></div></div>
+            <div class="rule"><span class="n">02</span><div><b>Fix the decision rule first</b><span>Write down metrics, thresholds and reruns before the first run.</span></div></div>
+            <div class="rule"><span class="n">03</span><div><b>Pair and interleave</b><span>Same seed within a pair, random order, one run at a time.</span></div></div>
+            <div class="rule"><span class="n">04</span><div><b>Measure from logs</b><span>Timestamps and costs from the server and the CLI, not the agents' own reports.</span></div></div>
+            <div class="rule"><span class="n">05</span><div><b>Isolate every run</b><span>A private server per run on spare ports, so runs never share state.</span></div></div>
+            <div class="rule"><span class="n">06</span><div><b>Report intervals, publish data</b><span>Mean with 95% intervals; release the harness, raw runs and transcripts.</span></div></div>
+          </div>
+          <p class="small muted">Start from a working harness: <a href="https://github.com/leondavi/pluto/tree/master/docs/research/experiments/subagents_vs_pluto" target="_blank" rel="noopener">subagents_vs_pluto</a> (scenarios, sandbox server, ledger) or <a href="https://github.com/leondavi/pluto/tree/master/docs/research/experiments/smart_tasks" target="_blank" rel="noopener">smart_tasks</a> (task generators and graders).</p>
+        </div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <span class="eyebrow">Research ideas</span>
+        <h2>Questions waiting for an experiment</h2>
+        <p class="lede">Each comes with a place to start in the repository.</p>
+      </div>
+      <div class="grid g3">
+        <div class="card idea-card card-hover reveal"><div class="lvl"><span class="pill">Starter</span></div><h3>Which primitive matters?</h3><p>Rerun Study 1 with one primitive removed at a time: no fencing, no FIFO queue, no deadlock detection.</p><div class="from">experiments/subagents_vs_pluto</div></div>
+        <div class="card idea-card card-hover reveal"><div class="lvl"><span class="pill">Starter</span></div><h3>Cheap and strong together</h3><p>Pair a small model with a large reviewer. When does a mixed team match a strong solo model on cost and quality?</p><div class="from">library/roles · demos/multiagents_vs_solo</div></div>
+        <div class="card idea-card card-hover reveal"><div class="lvl"><span class="pill">Intermediate</span></div><h3>Can agents find the right tool?</h3><p>Study 2 traced PST's overhead on light work to discoverability. Test guides, examples or hints that hand over whole routines.</p><div class="from">experiments/smart_tasks</div></div>
+        <div class="card idea-card card-hover reveal"><div class="lvl"><span class="pill">Intermediate</span></div><h3>Communication topology</h3><p>Compare star, mesh and hierarchical teams on the same task, and fit the hand-off latency model.</p><div class="from">research/llm-teams-coordination…</div></div>
+        <div class="card idea-card card-hover reveal"><div class="lvl"><span class="pill">Advanced</span></div><h3>Teams under a deadline</h3><p>How close do agent teams get to known optima on NP-hard instances, and how does coordination change that?</p><div class="from">experiments/optimization_teams</div></div>
+        <div class="card idea-card card-hover reveal"><div class="lvl"><span class="pill">Advanced</span></div><h3>Across machines</h3><p>Run teams on several hosts and measure what network distance does to locks, leases and hand-offs.</p><div class="from">library/roles/ssh-bridge.md</div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="wrap" style="max-width:860px">
+      <div class="section-head reveal"><span class="eyebrow">FAQ</span><h2>Common questions</h2></div>
+      <details class="faq reveal"><summary>Do I need Claude Code?<svg class="icon"><use href="#i-plus"/></svg></summary><p>No. Claude Code gets the smoothest path through the MCP adapter, but the terminal wrapper works with any terminal agent, and the TCP/HTTP protocol and Python SDK work from any language.</p></details>
+      <details class="faq reveal"><summary>Does Pluto plan or assign work?<svg class="icon"><use href="#i-plus"/></svg></summary><p>No. Planning stays with the agents, usually an orchestrator role. Pluto provides the substrate: identity, messaging, locks, tasks and jobs, with guarantees enforced by the server.</p></details>
+      <details class="faq reveal"><summary>How do I keep experiments from touching my everyday server?<svg class="icon"><use href="#i-plus"/></svg></summary><p>Start a private server per run on spare ports, as the study harnesses do. Each run then begins with empty locks, an empty fencing counter and no tasks.</p></details>
+      <details class="faq reveal"><summary>Is it safe to expose the server to a network?<svg class="icon"><use href="#i-plus"/></svg></summary><p>Run it on localhost. Pluto is research software provided as-is; read the disclaimer in CONSENT.md before use, and keep the server off public addresses.</p></details>
+      <details class="faq reveal"><summary>Will a multi-agent team always be cheaper or better?<svg class="icon"><use href="#i-plus"/></svg></summary><p>No, and the studies say so. A strong solo model was fastest on small tasks; resident agents use more tokens; PST cost more on light workloads. Pluto is built to make these trade-offs measurable.</p></details>
+    </div>
+  </section>
+</section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div>
+      <a class="brand" href="#/"><img src="assets/pluto.png" alt=""><span>Pluto</span></a>
+      <p style="margin-top:14px;max-width:36ch">The coordination runtime for teams of AI agents. Open source under the MIT licence.</p>
+    </div>
+    <div><h4>Project</h4><ul><li><a href="https://github.com/leondavi/pluto" target="_blank" rel="noopener">GitHub</a></li><li><a href="https://github.com/leondavi/pluto/blob/master/docs/guide/index.md" target="_blank" rel="noopener">Guides</a></li><li><a href="https://github.com/leondavi/pluto/blob/master/library/protocol.md" target="_blank" rel="noopener">Protocol</a></li><li><a href="https://github.com/leondavi/pluto/blob/master/CONSENT.md" target="_blank" rel="noopener">Disclaimer</a></li></ul></div>
+    <div><h4>Research</h4><ul><li><a href="#/research">Studies</a></li><li><a href="#/papers">Papers</a></li><li><a href="https://github.com/leondavi/pluto/tree/master/docs/research" target="_blank" rel="noopener">Data and harnesses</a></li><li><a href="https://github.com/leondavi/pluto/blob/master/CITATION.cff" target="_blank" rel="noopener">Citation</a></li></ul></div>
+    <div><h4>Author</h4><ul><li>David Leon</li><li><a href="https://orcid.org/0000-0001-8036-9964" target="_blank" rel="noopener">ORCID</a></li><li><a href="https://www.linkedin.com/in/leondavi/" target="_blank" rel="noopener">LinkedIn</a></li></ul></div>
+  </div>
+</footer>
+
+<div class="tooltip" id="tooltip" role="tooltip"></div>
+<div class="lightbox" id="lightbox"><img alt=""></div>
+
+<script src="js/papers-data.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/hero.js"></script>
+<script src="js/playground.js"></script>
+<script src="js/diagrams.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

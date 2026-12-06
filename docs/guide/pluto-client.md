@@ -24,9 +24,13 @@ Place these **before** the command name:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host HOST` | `127.0.0.1` | Pluto server host |
-| `--port PORT` | `9000` | Pluto TCP port |
+| `--host HOST` | config, `127.0.0.1` | Pluto server host |
+| `--port PORT` | config, `9200` | Pluto TCP port |
+| `--http-port PORT` | config, `9202` | Pluto HTTP port |
 | `--agent-id ID` | `pluto-cli` | Agent ID (used by `register`) |
+
+Defaults come from `config/pluto_config.json`; `PLUTO_HOST`,
+`PLUTO_PORT` and `PLUTO_HTTP_PORT` override it.
 | `--version` | — | Print the client version and exit |
 | `-h`, `--help` | — | Show usage and exit |
 
@@ -36,16 +40,18 @@ Place these **before** the command name:
 
 ### `ping`
 
-Verify connectivity to the Pluto server.
+Verify the server answers on HTTP `/health` and print its version. Does
+not register an agent.
 
 ```bash
 ./PlutoClient.sh ping
-./PlutoClient.sh --host 10.0.1.5 --port 9000 ping
+./PlutoClient.sh --host 10.0.1.5 --http-port 9202 ping
 ```
 
 ### `list`
 
-List all agents currently connected to the server.
+List all agents currently connected to the server (HTTP `/agents`; no
+registration).
 
 ```bash
 ./PlutoClient.sh list
@@ -107,7 +113,7 @@ and poll messages independently.
 | `--http` | — | Use HTTP registration |
 | `--stateless` | — | Register as stateless agent (longer TTL) |
 | `--ttl SECONDS` | `300` | TTL for HTTP/stateless mode |
-| `--http-port PORT` | `9001` | HTTP API port |
+| `--http-port PORT` | config, `9202` | HTTP API port (global option) |
 
 #### TCP daemon
 
@@ -118,8 +124,10 @@ automatically reconnects on failure.
 ./PlutoClient.sh register --daemon --agent-id my-agent
 ```
 
-The daemon writes its PID to `/tmp/pluto/daemon_<agent-id>.pid` and its
-log to `/tmp/pluto/daemon_<agent-id>.log`.
+The daemon writes its PID to `~/.pluto/run/client-<agent-id>.pid` and its
+log to `~/.pluto/run/client-<agent-id>.log`. It only keeps the agent
+present: messages sent to it are written to the log, nothing acts on them.
+The foreground `register` prints incoming messages instead.
 
 ---
 
@@ -127,8 +135,8 @@ log to `/tmp/pluto/daemon_<agent-id>.log`.
 
 ```bash
 # Remote server
-./PlutoClient.sh --host 10.0.1.5 --port 9000 ping
-./PlutoClient.sh --host 10.0.1.5 --port 9000 list
+./PlutoClient.sh --host 10.0.1.5 ping
+./PlutoClient.sh --host 10.0.1.5 list
 
 # Generate guide to a project directory
 ./PlutoClient.sh guide --output ./docs/agent_guide.md

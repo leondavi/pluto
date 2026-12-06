@@ -22,3 +22,7 @@ docs/demos/haiku_vs_sonnet/trace.json
 
 # Claude Code per-user local settings (permission allowlist, machine paths)
 .claude/settings.local.json
+
+# Python venv shared by the launchers
+.pluto-venv/
+.pluto-venv.lock/

@@ -12,6 +12,7 @@
 #   • Erlang/OTP 28 (from package manager or source build)
 #   • rebar3
 #   • Python 3.10+
+#   • the Python venv for the MCP adapters (.pluto-venv, when run from a clone)
 #
 # After installation the script verifies all tools and offers to build
 # the Pluto server via PlutoServer.sh --build.
@@ -593,6 +594,32 @@ verify_all() {
     fi
 }
 
+# ── Python venv ───────────────────────────────────────────────────────────────
+# Uses the launchers' shared library when this script runs from a clone;
+# a standalone copy of the installer skips the step.
+PLUTO_LIB="${SCRIPT_DIR}/src_sh/pluto_common.sh"
+
+setup_venv() {
+    [[ -f "${PLUTO_LIB}" ]] || return 0
+    echo ""
+    if ask_yes_no "Create the Python venv for the MCP adapters (.pluto-venv)?" "y"; then
+        if ( PLUTO_LOG_TAG="pluto-install"; . "${PLUTO_LIB}"; ensure_venv ); then
+            ok "Python venv ready."
+        else
+            warn "Venv setup failed; the launchers retry it on first use."
+        fi
+    fi
+}
+
+check_venv() {
+    [[ -f "${PLUTO_LIB}" ]] || return 0
+    if ( . "${PLUTO_LIB}"; venv_is_valid ); then
+        ok "Python venv ($( . "${PLUTO_LIB}"; echo "${PLUTO_VENV}")) ✓"
+    else
+        warn "Python venv missing or incomplete (created on first launch)"
+    fi
+}
+
 # ── Build Pluto ───────────────────────────────────────────────────────────────
 
 offer_build() {
@@ -601,8 +628,11 @@ offer_build() {
     fi
     echo ""
     if ask_yes_no "Build the Pluto server now? (compiles Erlang release)" "y"; then
-        run_with_spinner "Compiling Pluto server" \
-            bash "${SCRIPT_DIR}/PlutoServer.sh" --build
+        if ! run_with_spinner "Compiling Pluto server" \
+                bash "${SCRIPT_DIR}/PlutoServer.sh" --build; then
+            warn "Build did not complete; see the output above, then run ./PlutoServer.sh --build."
+            return 0
+        fi
         echo ""
         ok "${BOLD}Pluto is ready!${NC}"
         echo ""
@@ -627,6 +657,7 @@ Usage:
   $(basename "$0")            Interactive guided install
   $(basename "$0") --yes      Non-interactive (auto-accept all prompts)
   $(basename "$0") --check    Check installed dependencies (no changes)
+  $(basename "$0") --version  Print the version
   $(basename "$0") -h|--help  Show this help
 
 Supported platforms:
@@ -646,6 +677,10 @@ main() {
     case "${1:-}" in
         -h|--help)
             usage
+            exit 0
+            ;;
+        --version)
+            echo "PlutoInstall $(head -1 "${SCRIPT_DIR}/VERSION.md" 2>/dev/null | tr -d '[:space:]')"
             exit 0
             ;;
         --check)
@@ -698,6 +733,7 @@ main() {
         check_erlang || true
         check_rebar3 || true
         check_python || true
+        check_venv
         echo ""
         exit 0
     fi
@@ -714,6 +750,7 @@ main() {
 
     echo ""
     if verify_all; then
+        setup_venv
         offer_build
     else
         err "Some dependencies are still missing. Please resolve them and re-run."

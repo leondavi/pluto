@@ -4,6 +4,7 @@ Kept dependency-free so every submodule can import from here without
 creating cycles.
 """
 
+import codecs
 import os
 import pty
 import re
@@ -38,7 +39,22 @@ AGENT_STATE_ASKING_USER = "ASKING_USER"
 AGENT_STATE_READY = "READY"
 
 # ── ANSI escape stripper ─────────────────────────────────────────────────────
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07|\x1b\[.*?[@-~]")
+# Covers: CSI (ESC [ ... final), OSC terminated by BEL or ST (ESC \\, e.g.
+# OSC-8 hyperlinks), DCS/SOS/PM/APC strings (ESC P/X/^/_ ... ST),
+# charset designation (ESC ( B), and two-byte escapes (ESC 7, ESC 8, ESC =).
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"                 # CSI
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"       # OSC ... BEL | ST
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"                # DCS / SOS / PM / APC ... ST
+    r"|\x1b[ -/]+[0-~]"                         # nF: ESC ( B, ESC # 8, ...
+    r"|\x1b[0-~]"                               # Fp / Fe / Fs: ESC 7, ESC 8, ESC =
+)
+# An escape sequence that has started but not finished at the end of a
+# chunk (held back by AnsiStreamDecoder until the rest arrives).
+_ANSI_PARTIAL_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[PX^_][^\x1b]*\x1b?|[ -/]*)?\Z"
+)
+_PARTIAL_MAX = 4096
 
 
 def strip_ansi(text: str) -> str:
@@ -46,20 +62,46 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+class AnsiStreamDecoder:
+    """Decode a PTY byte stream chunk by chunk into ANSI-free text.
+
+    UTF-8 characters and escape sequences split across ``os.read`` chunks
+    are held back until complete, instead of being mangled into U+FFFD or
+    leaking escape fragments (``]8;;https://...``) into the text.
+    """
+
+    def __init__(self):
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._tail = ""
+
+    def feed(self, data: bytes) -> str:
+        text = self._tail + self._decoder.decode(data)
+        self._tail = ""
+        m = _ANSI_PARTIAL_RE.search(text)
+        if m and len(text) - m.start() <= _PARTIAL_MAX:
+            self._tail = text[m.start():]
+            text = text[:m.start()]
+        return strip_ansi(text)
+
+
 # ── Default patterns that indicate the agent is asking the user ──────────────
+# Matched (case-insensitive) against the LAST non-empty output line only.
 DEFAULT_ASK_PATTERNS = [
     r"\?\s*$",
     r"\[y/n\]",
-    r"\[Y/n\]",
     r"\[yes/no\]",
-    r"Enter choice",
-    r"Select.*:",
-    r"Confirm\?",
-    r"Continue\?",
-    r"Proceed\?",
-    r"Press Enter",
-    r"Type .* to continue",
+    r"\(y/n\)",
+    r"^\s*enter (?:your )?choice\b",
+    r"^\s*(?:please\s+)?select\s+(?:an?|one|the|your)\b.*:\s*$",
+    r"^\s*press enter\b",
+    r"^\s*type .* to continue",
 ]
+
+# How long the agent may sit on a question (ASKING_USER, no output, user
+# not typing) before injection is allowed anyway. Claude Code prints
+# nothing while idle, so a turn that ends with "...update the tests?"
+# would otherwise block every Pluto message forever.
+ASK_TIMEOUT_S = float(os.environ.get("PLUTO_ASK_TIMEOUT", 120.0))
 
 # How long after last output before considering the agent "idle" (fallback).
 SILENCE_TIMEOUT_S = 3.0

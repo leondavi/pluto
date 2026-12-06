@@ -1,6 +1,11 @@
 """Command-line interface behind ``PlutoClient.sh`` / ``pluto_client.py``.
 
 Subcommands: ``ping``, ``list``, ``stats`` (TCP) and ``guide`` (offline).
+
+``ping`` and ``stats`` use ops the server answers without registration, so
+they do not register an agent (no ``agent_joined`` broadcast to the real
+agents on the server). Only ``list`` registers. Host and port default to
+``config/pluto_config.json`` (see :func:`pluto_client_def.resolve_endpoint`).
 """
 
 import argparse
@@ -11,9 +16,8 @@ from pluto_client_def import (
     CLI_EPILOG,
     DEFAULT_AGENT_ID,
     DEFAULT_GUIDE_OUTPUT_PATH,
-    DEFAULT_HOST,
-    DEFAULT_PORT,
     PLUTO_LOGO,
+    resolve_endpoint,
 )
 from pluto_sdk.errors import PlutoError
 from pluto_sdk.guide import generate_agent_guide
@@ -21,16 +25,17 @@ from pluto_sdk.tcp_client import PlutoClient
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    default_host, default_port, _ = resolve_endpoint()
     parser = argparse.ArgumentParser(
         prog="pluto_client",
         description=CLI_DESCRIPTION,
         epilog=CLI_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--host", default=DEFAULT_HOST, metavar="HOST",
-                        help=f"Pluto server host (default: {DEFAULT_HOST})")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, metavar="PORT",
-                        help=f"Pluto server port (default: {DEFAULT_PORT})")
+    parser.add_argument("--host", default=default_host, metavar="HOST",
+                        help=f"Pluto server host (default: {default_host}, from config)")
+    parser.add_argument("--port", type=int, default=default_port, metavar="PORT",
+                        help=f"Pluto TCP port (default: {default_port}, from config)")
     parser.add_argument("--agent-id", default=DEFAULT_AGENT_ID, metavar="ID",
                         dest="agent_id",
                         help=f"Agent identifier used for registration (default: {DEFAULT_AGENT_ID})")
@@ -41,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "ping",
         help="Verify connectivity to a Pluto server.",
-        description="Register with the server and confirm the connection is live.",
+        description="Send a TCP ping (no agent registration) and confirm the server answers.",
     )
 
     # list
@@ -55,7 +60,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "stats",
         help="Query server statistics (locks, messages, deadlocks, per-agent).",
-        description="Connect to the server and retrieve runtime statistics.",
+        description="Retrieve runtime statistics (no agent registration).",
     )
 
     # guide
@@ -86,25 +91,25 @@ def _print_stats(data):
     mins, secs = divmod(int(uptime_s), 60)
     hours, mins = divmod(mins, 60)
 
-    print(f"\n  ╔══════════════════════════════════════════╗")
-    print(f"  ║         PLUTO SERVER STATISTICS          ║")
-    print(f"  ╠══════════════════════════════════════════╣")
+    print("\n  ╔══════════════════════════════════════════╗")
+    print("  ║         PLUTO SERVER STATISTICS          ║")
+    print("  ╠══════════════════════════════════════════╣")
     print(f"  ║  Uptime: {hours:02d}h {mins:02d}m {secs:02d}s" + " " * (26 - len(f"{hours:02d}h {mins:02d}m {secs:02d}s")) + "║")
-    print(f"  ╠══════════════════════════════════════════╣")
-    print(f"  ║  LIVE SNAPSHOT                           ║")
+    print("  ╠══════════════════════════════════════════╣")
+    print("  ║  LIVE SNAPSHOT                           ║")
     print(f"  ║    Active locks      : {str(live.get('active_locks', 0)):>16s} ║")
     print(f"  ║    Connected agents  : {str(live.get('connected_agents', 0)):>16s} ║")
     print(f"  ║    Total agents      : {str(live.get('total_agents', 0)):>16s} ║")
     print(f"  ║    Pending waiters   : {str(live.get('pending_waiters', 0)):>16s} ║")
     print(f"  ║    Wait graph edges  : {str(live.get('wait_graph_edges', 0)):>16s} ║")
-    print(f"  ╠══════════════════════════════════════════╣")
-    print(f"  ║  COUNTERS                                ║")
+    print("  ╠══════════════════════════════════════════╣")
+    print("  ║  COUNTERS                                ║")
     for key in sorted(counters.keys()):
         val = counters[key]
         label = key.replace("_", " ").title()
         print(f"  ║    {label:<22s}: {str(val):>10s} ║")
-    print(f"  ╠══════════════════════════════════════════╣")
-    print(f"  ║  PER-AGENT STATS                         ║")
+    print("  ╠══════════════════════════════════════════╣")
+    print("  ║  PER-AGENT STATS                         ║")
     if agent_stats:
         for aid in sorted(agent_stats.keys()):
             stats = agent_stats[aid]
@@ -113,8 +118,8 @@ def _print_stats(data):
                 label = k.replace("_", " ").title()
                 print(f"  ║      {label:<20s}: {str(stats[k]):>8s} ║")
     else:
-        print(f"  ║    (none)                                ║")
-    print(f"  ╚══════════════════════════════════════════╝\n")
+        print("  ║    (none)                                ║")
+    print("  ╚══════════════════════════════════════════╝\n")
 
 
 def main() -> None:
@@ -133,18 +138,22 @@ def main() -> None:
             output_path=args.output,
             host=args.host,
             port=args.port,
+            http_port=resolve_endpoint()[2],
         )
         print(content)
         print(f"[pluto] Guide written to: {args.output}")
         return
 
-    # ping and list both require a server connection
+    # ping and stats need no registration; list does.
+    register = args.command == "list"
+    client = PlutoClient(host=args.host, port=args.port, agent_id=args.agent_id,
+                         heartbeat_interval=0)
     try:
-        with PlutoClient(host=args.host, port=args.port, agent_id=args.agent_id) as client:
-            print(f"[pluto] Connected  host={args.host}  port={args.port}"
-                  f"  session_id={client.session_id}")
-
+        client.connect(register=register)
+        try:
             if args.command == "list":
+                print(f"[pluto] Connected  host={args.host}  port={args.port}"
+                      f"  session_id={client.session_id}")
                 agents = client.list_agents()
                 if agents:
                     print(f"[pluto] Connected agents ({len(agents)}):")
@@ -153,11 +162,13 @@ def main() -> None:
                 else:
                     print("[pluto] No agents currently connected.")
             elif args.command == "stats":
-                data = client.stats()
-                _print_stats(data)
+                _print_stats(client.stats())
             else:
-                print("[pluto] Registration OK — Pluto is reachable.")
-
+                client.ping()
+                print(f"[pluto] Pong from host={args.host} port={args.port}"
+                      " — Pluto is reachable.")
+        finally:
+            client.disconnect()
     except (OSError, PlutoError) as exc:
         print(f"[pluto] Error: {exc}", file=sys.stderr)
         sys.exit(1)

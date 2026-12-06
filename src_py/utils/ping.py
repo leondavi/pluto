@@ -7,7 +7,7 @@ import sys
 import time
 
 DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 9000
+DEFAULT_PORT = 9200
 TIMEOUT_S = 3
 
 

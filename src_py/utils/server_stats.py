@@ -20,7 +20,7 @@ import socket
 import sys
 
 DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 9000
+DEFAULT_PORT = 9200
 TIMEOUT_S = 3
 
 CYAN  = "\033[0;36m"

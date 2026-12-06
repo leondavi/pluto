@@ -3,6 +3,8 @@
 import json
 import os
 import shutil
+import sys
+import urllib.error
 import urllib.request
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -12,14 +14,29 @@ _DEFAULT_ROLES_DIR = os.path.normpath(
     os.path.join(_THIS_DIR, "..", "..", "library", "roles")
 )
 
+_SRC_PY = os.path.normpath(os.path.join(_THIS_DIR, ".."))
+if _SRC_PY not in sys.path:
+    sys.path.insert(0, _SRC_PY)
 
+from pluto_client_def import (  # noqa: E402
+    load_pluto_config as _load_pluto_config,
+    resolve_endpoint,
+)
+
+
+# Aider (prompt_toolkit) redraws its prompt as "\r\x1b[K> " and uses mode
+# prompts such as "architect> ", "ask> ", "code> ", "multi> ".
+_AIDER_READY = r"(?:^|[\r\n])(?:[a-z][\w-]* ?)?[>›] ?$"
+
+# ``ready_pattern: None`` means "idle after SILENCE_TIMEOUT_S of no output",
+# the conservative choice for TUIs whose idle prompt is not verified.
 KNOWN_FRAMEWORKS = {
     "claude": {
         "cmd_names": ["claude"],
         "display": "Claude Code",
         "default_args": [],
         "ready_pattern": None,  # Claude uses silence timeout
-        # ``claude --model <name>`` (e.g. ``claude-sonnet-4-5``).
+        # ``claude --model <name>`` (e.g. ``sonnet``, ``opus``, or a full id).
         "model_flag": "--model",
     },
     "copilot": {
@@ -27,25 +44,38 @@ KNOWN_FRAMEWORKS = {
         "display": "GitHub Copilot CLI",
         "default_args": [],
         "ready_pattern": r"Describe a task to get started",
-        # ``copilot --model <name>`` (e.g. ``gpt-5.2``, ``claude-sonnet-4.5``,
-        # ``claude-haiku-4.5``).
+        # ``copilot --model <name>`` (run ``copilot --help`` for the list).
         "model_flag": "--model",
     },
     "aider": {
         "cmd_names": ["aider"],
         "display": "Aider",
         "default_args": [],
-        "ready_pattern": r"^[>›] $",
+        "ready_pattern": _AIDER_READY,
         # ``aider --model <name>`` (e.g. ``sonnet``, ``gpt-4o``).
         "model_flag": "--model",
     },
     "cursor": {
-        "cmd_names": ["cursor"],
-        "display": "Cursor",
+        # The terminal agent is ``cursor-agent``; ``cursor`` opens the editor.
+        "cmd_names": ["cursor-agent"],
+        "display": "Cursor Agent CLI",
         "default_args": [],
         "ready_pattern": None,
-        # Cursor CLI does not expose a stable model flag in interactive mode.
-        "model_flag": None,
+        "model_flag": "--model",
+    },
+    "codex": {
+        "cmd_names": ["codex"],
+        "display": "OpenAI Codex CLI",
+        "default_args": [],
+        "ready_pattern": None,  # idle prompt unverified: silence timeout
+        "model_flag": "--model",
+    },
+    "gemini": {
+        "cmd_names": ["gemini"],
+        "display": "Gemini CLI",
+        "default_args": [],
+        "ready_pattern": None,  # idle prompt unverified: silence timeout
+        "model_flag": "-m",
     },
 }
 
@@ -102,6 +132,27 @@ def get_framework_ready_pattern(framework: str) -> str | None:
     return info["ready_pattern"] if info else None
 
 
+def server_supports_peek(host: str, http_port: int) -> bool | None:
+    """Probe whether the server has ``GET /agents/peek`` (v0.2.43+).
+
+    Read-only: a tokenless request is answered 400 ("missing token") by a
+    server that has the route and 404 by one that does not. Returns
+    ``None`` when the answer is inconclusive (unreachable, other status).
+    """
+    try:
+        url = f"http://{host}:{http_port}/agents/peek"
+        with urllib.request.urlopen(url, timeout=3):
+            return True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            return True
+        if exc.code == 404:
+            return False
+        return None
+    except Exception:
+        return None
+
+
 def check_pluto_status(host: str, http_port: int) -> dict | None:
     """Hit Pluto's ``/health`` endpoint; return dict or ``None`` if unreachable."""
     try:
@@ -114,23 +165,19 @@ def check_pluto_status(host: str, http_port: int) -> dict | None:
 
 
 def load_pluto_config() -> dict:
-    """Load ``config/pluto_config.json`` from the project root."""
-    candidates = [
-        os.path.normpath(
-            os.path.join(_THIS_DIR, "..", "..", "config", "pluto_config.json")
-        ),
-        os.path.normpath(
-            os.path.join(os.getcwd(), "config", "pluto_config.json")
-        ),
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            try:
-                with open(path) as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, IOError):
-                pass
-    return {}
+    """Load the server config (``$PLUTO_CONFIG`` or ``config/pluto_config.json``).
+
+    Delegates to :func:`pluto_client_def.load_pluto_config`, the one loader
+    every Python entry point shares.
+    """
+    return _load_pluto_config()
+
+
+def resolve_pluto_endpoint(host: str | None = None,
+                           http_port: int | None = None) -> tuple[str, int]:
+    """Return ``(host, http_port)``: explicit values, else config, else defaults."""
+    h, _tcp, port = resolve_endpoint(host=host, http_port=http_port)
+    return h, port
 
 
 # ── Role discovery ─────────────────────────────────────────────────────────────

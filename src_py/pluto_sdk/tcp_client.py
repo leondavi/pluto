@@ -6,9 +6,16 @@ their response arrives, while events the server pushes (messages, lock
 grants, broadcasts) are routed to registered handlers by a background
 reader thread.
 
+The server answers requests strictly in order and does not echo a
+request id, so the client serializes each send+receive pair and, when a
+request times out, discards the late reply instead of handing it to the
+next caller. A daemon heartbeat thread pings the server so an idle
+session is not evicted (the server drops TCP sessions after 30 s of
+silence and releases their locks).
+
 Example::
 
-    with PlutoClient(host="localhost", port=9000, agent_id="coder-1") as client:
+    with PlutoClient(host="localhost", port=9200, agent_id="coder-1") as client:
         lock_ref = client.acquire("workspace:experiment-17")
         client.send("reviewer-2", {"type": "ready"})
         client.release(lock_ref)
@@ -18,10 +25,12 @@ import json
 import queue
 import socket
 import threading
+import time
 from typing import Callable, Dict, List, Optional
 
 from pluto_client_def import (
     DEFAULT_AGENT_ID,
+    DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_HOST,
     DEFAULT_PORT,
     DEFAULT_TIMEOUT,
@@ -36,6 +45,7 @@ from pluto_client_def import (
     OP_BROADCAST,
     OP_FIND_AGENTS,
     OP_LIST_AGENTS,
+    OP_PING,
     OP_PUBLISH,
     OP_REGISTER,
     OP_RELEASE,
@@ -54,6 +64,7 @@ from pluto_client_def import (
     OP_TRY_ACQUIRE,
     OP_UNSUBSCRIBE,
     STATUS_OK,
+    STATUS_PONG,
     STATUS_UNAVAILABLE,
     STATUS_WAIT,
 )
@@ -77,50 +88,114 @@ class PlutoClient:
         agent_id: str = DEFAULT_AGENT_ID,
         timeout: float = DEFAULT_TIMEOUT,
         attributes: Optional[Dict] = None,
+        heartbeat_interval: Optional[float] = DEFAULT_HEARTBEAT_INTERVAL,
+        connect_timeout: Optional[float] = None,
     ):
+        """
+        Args:
+            timeout: seconds to wait for each response.
+            heartbeat_interval: seconds between keep-alive pings; ``None``
+                or ``0`` disables the heartbeat thread.
+            connect_timeout: TCP connect timeout (defaults to *timeout*).
+        """
         self.host = host
         self.port = port
         self.agent_id = agent_id
         self.timeout = timeout
         self.attributes = attributes or {}
+        self.heartbeat_interval = heartbeat_interval or 0
+        self.connect_timeout = connect_timeout or timeout
 
         self.session_id: Optional[str] = None
+        #: Set when the connection is gone (server closed it, or disconnect()).
+        self.closed_reason: Optional[str] = None
 
         self._sock: Optional[socket.socket] = None
-        self._send_lock = threading.Lock()
+        self._send_lock = threading.Lock()      # one writer on the socket
+        self._request_lock = threading.Lock()   # one request in flight
+        self._state_lock = threading.Lock()     # guards _skip_replies + queue hand-off
+        self._skip_replies = 0                  # late replies of timed-out requests
         self._response_queue: queue.Queue = queue.Queue()
         self._event_handlers: Dict[str, List[Callable]] = {}
         self._reader_thread: Optional[threading.Thread] = None
+        self._heartbeat_thread: Optional[threading.Thread] = None
+        self._heartbeat_stop = threading.Event()
+        self._last_request = 0.0
         self._running = False
 
     # ── Connection lifecycle ──────────────────────────────────────────────────
 
-    def connect(self):
-        """Open a TCP connection to Pluto and register this agent."""
-        self._sock = socket.create_connection((self.host, self.port))
-        self._running = True
-        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
-        self._reader_thread.start()
+    def connect(self, register: bool = True):
+        """Open a TCP connection to Pluto and (by default) register.
 
-        msg = {"op": OP_REGISTER, "agent_id": self.agent_id}
-        if self.attributes:
-            msg["attributes"] = self.attributes
-        resp = self._send_and_wait(msg)
-        self.session_id = resp.get("session_id")
-        # Server may assign a different agent_id if the requested one was taken
-        if resp.get("agent_id"):
-            self.agent_id = resp["agent_id"]
+        With ``register=False`` only the ops that need no registration
+        (``ping``, ``stats``) are usable, and no ``agent_joined`` event is
+        broadcast. Raises :class:`PlutoError` (or ``OSError``) on failure;
+        the socket and threads are cleaned up first.
+        """
+        self.closed_reason = None
+        self._skip_replies = 0
+        self._response_queue = queue.Queue()
+        try:
+            self._sock = socket.create_connection(
+                (self.host, self.port), timeout=self.connect_timeout)
+            self._sock.settimeout(None)
+            self._running = True
+            self._reader_thread = threading.Thread(
+                target=self._read_loop, daemon=True, name="pluto-tcp-reader")
+            self._reader_thread.start()
+
+            if register:
+                msg = {"op": OP_REGISTER, "agent_id": self.agent_id}
+                if self.attributes:
+                    msg["attributes"] = self.attributes
+                resp = self._send_and_wait(msg)
+                if resp.get("status") != STATUS_OK:
+                    raise PlutoError(
+                        f"register failed: {resp.get('reason', resp)}")
+                self.session_id = resp.get("session_id")
+                # Server may assign a different agent_id if the requested
+                # one was taken.
+                if resp.get("agent_id"):
+                    self.agent_id = resp["agent_id"]
+        except BaseException:
+            self._teardown("connect failed")
+            raise
+
+        if self.heartbeat_interval > 0:
+            self._heartbeat_stop.clear()
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop, daemon=True,
+                name="pluto-tcp-heartbeat")
+            self._heartbeat_thread.start()
 
     def disconnect(self):
-        """Close the connection gracefully."""
+        """Close the connection gracefully and stop background threads."""
+        self._teardown("disconnected")
+
+    def _teardown(self, reason: str):
         self._running = False
-        if self._sock:
+        self._heartbeat_stop.set()
+        if self.closed_reason is None:
+            self.closed_reason = reason
+        sock, self._sock = self._sock, None
+        if sock is not None:
             try:
-                self._sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._sock.close()
-            self._sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+        me = threading.current_thread()
+        for t in (self._reader_thread, self._heartbeat_thread):
+            if t is not None and t is not me and t.is_alive():
+                t.join(timeout=2.0)
+
+    @property
+    def connected(self) -> bool:
+        return self._sock is not None and self.closed_reason is None
 
     def __enter__(self):
         self.connect()
@@ -128,6 +203,13 @@ class PlutoClient:
 
     def __exit__(self, *_):
         self.disconnect()
+
+    def ping(self) -> dict:
+        """Liveness check; also refreshes this session's heartbeat."""
+        resp = self._send_and_wait({"op": OP_PING})
+        if resp.get("status") != STATUS_PONG:
+            raise PlutoError(resp.get("reason", "ping failed"))
+        return resp
 
     # ── Coordination operations ───────────────────────────────────────────────
 
@@ -406,17 +488,61 @@ class PlutoClient:
 
     # ── Internals ─────────────────────────────────────────────────────────────
 
+    _CLOSED = object()  # queue sentinel: the reader saw the socket close
+
     def _send_raw(self, obj: dict):
         line = (json.dumps(obj) + "\n").encode("utf-8")
         with self._send_lock:
+            if self._sock is None:
+                raise PlutoError(
+                    f"not connected ({self.closed_reason or 'call connect()'})")
             self._sock.sendall(line)
 
     def _send_and_wait(self, obj: dict) -> dict:
-        self._send_raw(obj)
-        try:
-            return self._response_queue.get(timeout=self.timeout)
-        except queue.Empty:
-            raise PlutoError(f"timeout waiting for response to op={obj.get('op')}")
+        """Send one request and return its reply.
+
+        Requests are serialized: replies carry no request id, so pairing
+        is by order. A reply that arrives after its request timed out is
+        dropped by the reader (``_skip_replies``) rather than returned to
+        the next caller.
+        """
+        op = obj.get("op")
+        with self._request_lock:
+            if self.closed_reason is not None:
+                raise PlutoError(f"connection closed ({self.closed_reason})")
+            self._last_request = time.monotonic()
+            try:
+                self._send_raw(obj)
+            except OSError as exc:
+                raise PlutoError(f"send failed for op={op}: {exc}") from exc
+            try:
+                resp = self._response_queue.get(timeout=self.timeout)
+            except queue.Empty:
+                with self._state_lock:
+                    try:  # reply raced the timeout: it is ours
+                        resp = self._response_queue.get_nowait()
+                    except queue.Empty:
+                        self._skip_replies += 1
+                        raise PlutoError(
+                            f"timeout waiting for response to op={op}")
+            if resp is self._CLOSED:
+                self._response_queue.put(self._CLOSED)  # wake later callers
+                raise PlutoError(
+                    f"connection closed by server while waiting for op={op}")
+            return resp
+
+    def _heartbeat_loop(self):
+        interval = self.heartbeat_interval
+        while not self._heartbeat_stop.wait(min(1.0, interval)):
+            if not self._running:
+                return
+            if time.monotonic() - self._last_request < interval:
+                continue
+            try:
+                self.ping()
+            except PlutoError:
+                if self.closed_reason is not None:
+                    return
 
     def _read_loop(self):
         """
@@ -424,20 +550,27 @@ class PlutoClient:
 
         Lines with an "event" key are dispatched to registered handlers.
         All other lines (responses) are put on the response queue for the
-        blocked _send_and_wait call.
+        blocked _send_and_wait call. When the socket closes, waiting
+        callers are woken with an error instead of sitting out the timeout.
         """
         buf = b""
+        sock = self._sock
         try:
-            while self._running:
-                chunk = self._sock.recv(4096)
+            while self._running and sock is not None:
+                chunk = sock.recv(4096)
                 if not chunk:
                     break
                 buf += chunk
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
-                    self._dispatch_line(line.decode("utf-8").strip())
+                    self._dispatch_line(line.decode("utf-8", "replace").strip())
         except OSError:
             pass  # socket was closed; normal on disconnect
+        if self.closed_reason is None:
+            self.closed_reason = "closed by server"
+        self._running = False
+        self._heartbeat_stop.set()
+        self._response_queue.put(self._CLOSED)
 
     def _dispatch_line(self, line: str):
         if not line:
@@ -445,7 +578,14 @@ class PlutoClient:
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
-            return
+            # Replies are paired by order, so an unparseable line must still
+            # use up a reply slot; dropping it would shift every later
+            # reply onto the wrong request.
+            msg = {"status": "error", "reason": "malformed_reply",
+                   "raw": line[:200]}
+        if not isinstance(msg, dict):
+            msg = {"status": "error", "reason": "malformed_reply",
+                   "raw": line[:200]}
 
         if "event" in msg:
             event_type = msg["event"]
@@ -455,4 +595,8 @@ class PlutoClient:
                 except Exception:
                     pass  # don't crash the reader thread on bad handler code
         else:
-            self._response_queue.put(msg)
+            with self._state_lock:
+                if self._skip_replies > 0:
+                    self._skip_replies -= 1  # reply to a timed-out request
+                    return
+                self._response_queue.put(msg)

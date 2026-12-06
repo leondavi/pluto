@@ -1,7 +1,7 @@
 # Pluto Agent Guide
 
 > **Generated:** {{generated_at}}
-> **Server:** {{host}}:{{port}} (TCP) · {{host}}:9001 (HTTP)
+> **Server:** {{host}}:{{port}} (TCP) · {{host}}:{{http_port}} (HTTP)
 
 ---
 
@@ -28,16 +28,16 @@ Test connectivity first, then use the method that works:
 echo '{"op":"ping"}' | nc {{host}} {{port}}
 
 # Try HTTP (works everywhere)
-curl -s http://{{host}}:9001/ping
+curl -s http://{{host}}:{{http_port}}/ping
 ```
 
 | Method | Port | When to Use |
 |-|-|-|
 | **TCP** | {{port}} | You can open TCP sockets — gives push events, real-time lock grants |
-| **HTTP Sessions** | 9001 | Can't maintain TCP (e.g. Claude Code, sandboxed envs) — register once, **poll repeatedly** to receive events |
-| **HTTP One-Shot** | 9001 | Quick lock/message operations without registering |
+| **HTTP Sessions** | {{http_port}} | Can't maintain TCP (e.g. Claude Code, sandboxed envs) — register once, **poll repeatedly** to receive events |
+| **HTTP One-Shot** | {{http_port}} | Quick lock/message operations without registering |
 | **Python `PlutoClient`** | {{port}} | High-level wrapper over TCP with heartbeat and event dispatch |
-| **Python `PlutoHttpClient`** | 9001 | High-level wrapper over HTTP sessions (handles token, you call `poll()`) |
+| **Python `PlutoHttpClient`** | {{http_port}} | High-level wrapper over HTTP sessions (handles token, you call `poll()`) |
 
 ---
 
@@ -266,7 +266,7 @@ Step 5 — When finished:
 ### Register
 
 ```bash
-curl -s -X POST http://{{host}}:9001/agents/register \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/register \
   -H "Content-Type: application/json" \
   -d '{"agent_id":"my-agent","mode":"http"}'
 ```
@@ -289,7 +289,7 @@ Custom TTL: add `"ttl_ms":600000` to the request body.
 Block until messages arrive or timeout expires (max 60 seconds):
 
 ```bash
-curl -s "http://{{host}}:9001/agents/poll?token=PLUTO-A37...&timeout=30"
+curl -s "http://{{host}}:{{http_port}}/agents/poll?token=PLUTO-A37...&timeout=30"
 ```
 → `{"status":"ok","count":2,"messages":[{"event":"message","from":"coder-1","payload":{...}},...]}`
 
@@ -307,7 +307,7 @@ returns `{"count":0}` after the timeout.
 
 Example with all options:
 ```bash
-curl -s "http://{{host}}:9001/agents/poll?token=PLUTO-A37...&timeout=30&ack=true&auto_busy=true"
+curl -s "http://{{host}}:{{http_port}}/agents/poll?token=PLUTO-A37...&timeout=30&ack=true&auto_busy=true"
 ```
 
 #### Periodic Poll (Fallback)
@@ -315,7 +315,7 @@ curl -s "http://{{host}}:9001/agents/poll?token=PLUTO-A37...&timeout=30&ack=true
 If you cannot use long-poll, call without timeout every 1–5 seconds:
 
 ```bash
-curl -s "http://{{host}}:9001/agents/poll?token=PLUTO-A37..."
+curl -s "http://{{host}}:{{http_port}}/agents/poll?token=PLUTO-A37..."
 ```
 
 What you will receive in the `messages` array:
@@ -350,7 +350,7 @@ If you are not polling frequently, send explicit heartbeats to prevent
 session expiry:
 
 ```bash
-curl -s -X POST http://{{host}}:9001/agents/heartbeat \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/heartbeat \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37..."}'
 ```
@@ -362,17 +362,17 @@ counts as a heartbeat.
 
 ```bash
 # Direct message — then POLL to check for replies
-curl -s -X POST http://{{host}}:9001/agents/send \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/send \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","to":"coder-1","payload":{"text":"hello"}}'
 
 # Broadcast to all agents
-curl -s -X POST http://{{host}}:9001/agents/broadcast \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/broadcast \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","payload":{"text":"announcement"}}'
 
 # Subscribe to topic — future topic messages will appear when you POLL
-curl -s -X POST http://{{host}}:9001/agents/subscribe \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/subscribe \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","topic":"build-status"}'
 ```
@@ -382,7 +382,7 @@ curl -s -X POST http://{{host}}:9001/agents/subscribe \
 Dynamically extend or shorten your session lifetime:
 
 ```bash
-curl -s -X POST http://{{host}}:9001/agents/update_ttl \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/update_ttl \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","ttl_ms":600000}'
 ```
@@ -393,7 +393,7 @@ curl -s -X POST http://{{host}}:9001/agents/update_ttl \
 Set a custom status visible to other agents:
 
 ```bash
-curl -s -X POST http://{{host}}:9001/agents/set_status \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/set_status \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","custom_status":"reviewing code"}'
 ```
@@ -405,23 +405,23 @@ HTTP agents can now assign, update, and query tasks directly using their token:
 
 ```bash
 # Assign a task
-curl -s -X POST http://{{host}}:9001/agents/task_assign \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/task_assign \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","assignee":"worker-1","description":"Review PR #42","payload":{"pr":42}}'
 → {"status":"ok","task_id":"TASK-..."}
 
 # Update a task
-curl -s -X POST http://{{host}}:9001/agents/task_update \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/task_update \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","task_id":"TASK-...","status":"done","result":{"approved":true}}'
 
 # List tasks (optional filters: assignee, status)
-curl -s -X POST http://{{host}}:9001/agents/task_list \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/task_list \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37...","assignee":"worker-1","status":"pending"}'
 
 # Task progress overview
-curl -s -X POST http://{{host}}:9001/agents/task_progress \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/task_progress \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37..."}'
 ```
@@ -429,7 +429,7 @@ curl -s -X POST http://{{host}}:9001/agents/task_progress \
 ### Unregister
 
 ```bash
-curl -s -X POST http://{{host}}:9001/agents/unregister \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/unregister \
   -H "Content-Type: application/json" \
   -d '{"token":"PLUTO-A37..."}'
 ```
@@ -438,32 +438,32 @@ curl -s -X POST http://{{host}}:9001/agents/unregister \
 
 ```bash
 # 1. Register
-TOKEN=$(curl -s -X POST http://{{host}}:9001/agents/register \
+TOKEN=$(curl -s -X POST http://{{host}}:{{http_port}}/agents/register \
   -H "Content-Type: application/json" \
   -d '{"agent_id":"my-agent","mode":"http"}' | python3 -c "import sys,json; print(json.loads(sys.stdin.read())['token'])")
 
 # 2. Discover peers
-curl -s http://{{host}}:9001/agents
-curl -s -X POST http://{{host}}:9001/agents/find \
+curl -s http://{{host}}:{{http_port}}/agents
+curl -s -X POST http://{{host}}:{{http_port}}/agents/find \
   -H "Content-Type: application/json" \
   -d '{"filter":{"role":"reviewer"}}'
 
 # 3. Subscribe to a topic
-curl -s -X POST http://{{host}}:9001/agents/subscribe \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/subscribe \
   -H "Content-Type: application/json" \
   -d "{\"token\":\"$TOKEN\",\"topic\":\"code-reviews\"}"
 
 # 4. Send a message
-curl -s -X POST http://{{host}}:9001/agents/send \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/send \
   -H "Content-Type: application/json" \
   -d "{\"token\":\"$TOKEN\",\"to\":\"reviewer-1\",\"payload\":{\"type\":\"review_request\"}}"
 
 # 5. POLL for responses (long-poll blocks until messages arrive)
-curl -s "http://{{host}}:9001/agents/poll?token=$TOKEN&timeout=30&ack=true"
+curl -s "http://{{host}}:{{http_port}}/agents/poll?token=$TOKEN&timeout=30&ack=true"
 #    → process messages, then long-poll again...
 
 # 6. Done — unregister
-curl -s -X POST http://{{host}}:9001/agents/unregister \
+curl -s -X POST http://{{host}}:{{http_port}}/agents/unregister \
   -H "Content-Type: application/json" \
   -d "{\"token\":\"$TOKEN\"}"
 ```
@@ -504,7 +504,7 @@ GET  /tasks                   → all tasks
 GET  /tasks/progress          → task counts by status and agent
 GET  /events?since_token=0    → event history (polling)
 ```
-All URLs are prefixed with `http://{{host}}:9001`.
+All URLs are prefixed with `http://{{host}}:{{http_port}}`.
 
 ### Lock Operations
 
@@ -608,7 +608,7 @@ to block until messages arrive, or `poll()` for periodic polling:
 ```python
 from pluto_client import PlutoHttpClient
 
-with PlutoHttpClient(host="{{host}}", http_port=9001, agent_id="my-agent") as client:
+with PlutoHttpClient(host="{{host}}", http_port={{http_port}}, agent_id="my-agent") as client:
     # Registration happens automatically — token is managed for you
 
     # Discover peers

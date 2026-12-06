@@ -11,8 +11,8 @@ Both approaches give you full control over every protocol operation.
 
 | Transport | Default port | Use case |
 |-----------|-------------|----------|
-| TCP (newline-delimited JSON) | `9000` | Persistent agents with heartbeat + push events |
-| HTTP (REST JSON) | `9001` | One-shot operations, dashboards, CLI tools |
+| TCP (newline-delimited JSON) | `9200` | Persistent agents with heartbeat + push events |
+| HTTP (REST JSON) | `9202` | One-shot operations, dashboards, CLI tools |
 
 ---
 
@@ -149,7 +149,7 @@ and stays the stable import path.
 ```python
 from pluto_client import PlutoClient
 
-client = PlutoClient(host="localhost", port=9000, agent_id="my-agent")
+client = PlutoClient(host="localhost", port=9200, agent_id="my-agent")
 client.connect()
 
 # Acquire an exclusive lock
@@ -175,7 +175,7 @@ client.disconnect()
 ### Context Manager
 
 ```python
-with PlutoClient(host="localhost", port=9000, agent_id="coder-1") as client:
+with PlutoClient(host="localhost", port=9200, agent_id="coder-1") as client:
     lock_ref = client.acquire("file:/src/main.py", ttl_ms=30000)
     # ... work ...
     client.release(lock_ref)
@@ -193,23 +193,24 @@ explicit shutdowns:
 ```python
 from pluto_client import PlutoClient
 import json
+import os
 
 # ── Take a snapshot ──────────────────────────────────────────────────
-with PlutoClient(host="localhost", port=9000, agent_id="coder-1") as client:
+with PlutoClient(host="localhost", port=9200, agent_id="coder-1") as client:
     # Option A: receive payload inline
     snap = client.snapshot_self()
     # snap = {"plut": {...}, "prompt": "...markdown..."}
 
     # Option B: write both files to disk in one call
-    plut_path, md_path = client.save_snapshot_files("/tmp/pluto/snapshots")
-    # → /tmp/pluto/snapshots/coder-1.plut
-    # → /tmp/pluto/snapshots/coder-1-recovery.md
+    plut_path, md_path = client.save_snapshot_files("~/.pluto/snapshots")
+    # → ~/.pluto/snapshots/coder-1.plut
+    # → ~/.pluto/snapshots/coder-1-recovery.md
 
 # ── Restore on a later run ───────────────────────────────────────────
-with open("/tmp/pluto/snapshots/coder-1.plut") as f:
+with open(os.path.expanduser("~/.pluto/snapshots/coder-1.plut")) as f:
     plut = json.load(f)
 
-with PlutoClient(host="localhost", port=9000, agent_id="coder-1") as client:
+with PlutoClient(host="localhost", port=9200, agent_id="coder-1") as client:
     # `connect()` already called register; now overlay the snapshot
     result = client.restore_from_snapshot(plut)
     # result["reclaimed_locks"] — still held; fencing tokens unchanged
@@ -251,43 +252,43 @@ responsibility, not the snapshot's.
 
 ## HTTP API (Quick Reference)
 
-The HTTP API at port 9001 is suitable for one-shot operations and dashboards.
+The HTTP API at port 9202 is suitable for one-shot operations and dashboards.
 
 ```bash
 # Health check
-curl http://localhost:9001/health
+curl http://localhost:9202/health
 
 # List agents
-curl http://localhost:9001/agents
+curl http://localhost:9202/agents
 
 # List active locks
-curl http://localhost:9001/locks
+curl http://localhost:9202/locks
 
 # Acquire a lock
 curl -X POST -H "Content-Type: application/json" \
   -d '{"agent_id":"coder-1","resource":"file:/src/main.py","mode":"write","ttl_ms":30000}' \
-  http://localhost:9001/locks/acquire
+  http://localhost:9202/locks/acquire
 
 # Release a lock
 curl -X POST -H "Content-Type: application/json" \
   -d '{"lock_ref":"LOCK-42","agent_id":"coder-1"}' \
-  http://localhost:9001/locks/release
+  http://localhost:9202/locks/release
 
 # Query event history
-curl "http://localhost:9001/events?since_token=0&limit=50"
+curl "http://localhost:9202/events?since_token=0&limit=50"
 
 # Register via HTTP (returns a session token)
 curl -X POST -H "Content-Type: application/json" \
   -d '{"agent_id":"my-agent","mode":"http","ttl_ms":300000}' \
-  http://localhost:9001/agents/register
+  http://localhost:9202/agents/register
 
 # Heartbeat (keep HTTP session alive)
 curl -X POST -H "Content-Type: application/json" \
   -d '{"token":"YOUR-TOKEN"}' \
-  http://localhost:9001/agents/heartbeat
+  http://localhost:9202/agents/heartbeat
 
 # Poll for messages (HTTP agents)
-curl "http://localhost:9001/agents/poll?token=YOUR-TOKEN"
+curl "http://localhost:9202/agents/poll?token=YOUR-TOKEN"
 ```
 
 ### Full HTTP Endpoint Table

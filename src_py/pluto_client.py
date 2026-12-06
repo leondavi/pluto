@@ -10,7 +10,7 @@ from here before the split still is, so existing agents keep working.
 Basic usage (TCP):
     from pluto_client import PlutoClient
 
-    client = PlutoClient(host="localhost", port=9000, agent_id="coder-1")
+    client = PlutoClient(host="localhost", port=9200, agent_id="coder-1")
     client.connect()
 
     lock_ref = client.acquire("file:/repo/src/model.erl", ttl_ms=30000)
@@ -21,7 +21,7 @@ Basic usage (TCP):
     client.disconnect()
 
 Context manager:
-    with PlutoClient(host="localhost", port=9000, agent_id="coder-1") as client:
+    with PlutoClient(host="localhost", port=9200, agent_id="coder-1") as client:
         lock_ref = client.acquire("workspace:experiment-17")
         client.release(lock_ref)
 
@@ -33,7 +33,7 @@ Receiving async events:
 HTTP (token session, used by the MCP adapter):
     from pluto_client import PlutoHttpClient
 
-    with PlutoHttpClient(host="localhost", http_port=9001, agent_id="claude-1") as c:
+    with PlutoHttpClient(host="localhost", http_port=9202, agent_id="claude-1") as c:
         c.send("coder-1", {"type": "ping"})
         messages = c.peek()
 

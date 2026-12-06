@@ -74,7 +74,7 @@
 
 <header class="site-header">
   <div class="header-inner">
-    <a class="brand" href="#/" aria-label="Pluto home"><img src="assets/pluto.png" alt=""><span>Pluto</span><span class="ver">v0.6.0</span></a>
+    <a class="brand" href="#/" aria-label="Pluto home"><img src="assets/pluto.png" alt=""><span>Pluto</span><span class="ver">v0.6.1</span></a>
     <nav class="nav" id="nav" aria-label="Main">
       <span class="nav-pill" aria-hidden="true"></span>
       <a href="#/" data-view="home">Overview</a>
@@ -557,7 +557,7 @@
   title   = {Pluto: A coordination and messaging
              server for AI agents},
   url     = {https://github.com/leondavi/pluto},
-  version = {0.6.0},
+  version = {0.6.1},
   year    = {2026}
 }</pre></div>
         </div>
@@ -602,22 +602,24 @@
 <pre><span class="p">$ </span>./PlutoServer.sh <span class="k">--daemon</span>
 <span class="p">$ </span>./PlutoClient.sh ping
 <span class="p">$ </span>curl -s http://127.0.0.1:9202/health</pre></div>
-          <div class="expect"><svg class="icon"><use href="#i-check"/></svg><span>The health check answers with the server version (0.6.0). <code>./PlutoServer.sh --status</code> shows the same.</span></div>
+          <div class="expect"><svg class="icon"><use href="#i-check"/></svg><span>The health check answers with the server version (0.6.1). <code>./PlutoServer.sh --status</code> shows the same.</span></div>
         </div></div>
         <div class="step reveal"><div class="step-n">3</div><div class="step-body">
           <h3>Connect two agents</h3>
           <p>Open two terminals. Give each agent an identity and a role from the role library.</p>
           <div class="alt-tabs" data-alt>
-            <div class="seg" role="tablist"><button role="tab" aria-selected="true" data-alt-btn="claude">Claude Code (MCP)</button><button role="tab" data-alt-btn="other">Any terminal agent</button><button role="tab" data-alt-btn="sdk">Python SDK</button></div>
+            <div class="seg" role="tablist"><button role="tab" aria-selected="true" data-alt-btn="claude">MCP: Claude, Copilot, Gemini</button><button role="tab" data-alt-btn="other">Any terminal agent</button><button role="tab" data-alt-btn="sdk">Python SDK</button></div>
             <div class="alt-panel on" data-alt-panel="claude"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">two terminals</span><button class="copy" data-copy="./PlutoMCPFriend.sh --agent-id orchestrator-1 --role orchestrator&#10;./PlutoMCPFriend.sh --agent-id coder-1 --role specialist"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
 <pre><span class="c"># terminal A</span>
 <span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">orchestrator-1</span> <span class="k">--role</span> <span class="s">orchestrator</span>
 <span class="c"># terminal B</span>
-<span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--role</span> <span class="s">specialist</span></pre></div></div>
-            <div class="alt-panel" data-alt-panel="other"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">two terminals</span><button class="copy" data-copy="./PlutoAgentFriend.sh --agent-id orchestrator-1 --framework copilot --role orchestrator&#10;./PlutoAgentFriend.sh --agent-id coder-1 --framework copilot --role specialist"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
-<pre><span class="c"># wraps Copilot CLI, Aider, Cursor or a custom CLI in a PTY proxy</span>
-<span class="p">$ </span>./PlutoAgentFriend.sh <span class="k">--agent-id</span> <span class="s">orchestrator-1</span> <span class="k">--framework</span> <span class="s">copilot</span> <span class="k">--role</span> <span class="s">orchestrator</span>
-<span class="p">$ </span>./PlutoAgentFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--framework</span> <span class="s">copilot</span> <span class="k">--role</span> <span class="s">specialist</span></pre></div></div>
+<span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--role</span> <span class="s">specialist</span>
+<span class="c"># Copilot CLI or Gemini CLI instead of Claude Code</span>
+<span class="p">$ </span>./PlutoMCPFriend.sh <span class="k">--agent-id</span> <span class="s">coder-2</span> <span class="k">--role</span> <span class="s">specialist</span> <span class="k">--client</span> <span class="s">copilot</span></pre></div></div>
+            <div class="alt-panel" data-alt-panel="other"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">two terminals</span><button class="copy" data-copy="./PlutoAgentFriend.sh --agent-id orchestrator-1 --framework aider --role orchestrator&#10;./PlutoAgentFriend.sh --agent-id coder-1 --framework aider --role specialist"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
+<pre><span class="c"># wraps Codex, Gemini, Aider, Cursor Agent or a custom CLI in a PTY proxy</span>
+<span class="p">$ </span>./PlutoAgentFriend.sh <span class="k">--agent-id</span> <span class="s">orchestrator-1</span> <span class="k">--framework</span> <span class="s">aider</span> <span class="k">--role</span> <span class="s">orchestrator</span>
+<span class="p">$ </span>./PlutoAgentFriend.sh <span class="k">--agent-id</span> <span class="s">coder-1</span> <span class="k">--framework</span> <span class="s">aider</span> <span class="k">--role</span> <span class="s">specialist</span></pre></div></div>
             <div class="alt-panel" data-alt-panel="sdk"><div class="term"><div class="term-bar"><span class="lights"><i></i><i></i><i></i></span><span class="title">agent.py</span><button class="copy" data-copy-from="sdkCode"><svg class="icon icon-sm"><use href="#i-copy"/></svg>Copy</button></div>
 <pre id="sdkCode"><span class="k">from</span> pluto_client <span class="k">import</span> PlutoClient
 

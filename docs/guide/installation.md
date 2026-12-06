@@ -11,13 +11,16 @@ Pluto needs three things on the host:
 
 | Tool | Version | Used by |
 |-|-|-|
-| **Erlang/OTP** | 26 or newer (28 recommended) | The Pluto server |
+| **Erlang/OTP** | 27 or newer (28 recommended) | The Pluto server |
 | **rebar3** | 3.20+ | Building the server |
-| **Python** | 3.10+ | The Pluto client and `PlutoAgentFriend` wrapper |
+| **Python** | 3.10+ | The launchers, client and adapters |
+| **lsof**, **rsync** | any | `PlutoServer.sh` (port checks, build) |
 
 Optional, only if you plan to wrap a particular agent:
 
-- `claude` (Anthropic Claude Code), `aider`, `cursor`, or `copilot` CLI on `PATH`.
+- `claude` (Claude Code), `copilot` (GitHub Copilot CLI) or `gemini`
+  (Gemini CLI) for `PlutoMCPFriend.sh`; `aider` or `cursor` for
+  `PlutoAgentFriend.sh`.
 
 ## Guided install (recommended)
 
@@ -35,7 +38,8 @@ The installer:
 1. Detects macOS (Homebrew) or Debian/Ubuntu (apt) and installs Erlang/OTP.
 2. Installs `rebar3` (via Homebrew, apt, or a single `curl | bash` if neither has it).
 3. Verifies Python 3.10+ is on `PATH`.
-4. Offers to build the Pluto release immediately via `./PlutoServer.sh --build`.
+4. Creates the Python venv `.pluto-venv/` and installs `requirements.txt`.
+5. Offers to build the Pluto release via `./PlutoServer.sh --build`.
 
 If a step fails, the installer prints the exact command it tried so you
 can retry manually. None of the steps modify your shell profile or `PATH`
@@ -77,9 +81,17 @@ After dependencies are in place:
 ```
 
 This compiles every Erlang module and assembles a release under
-`/tmp/pluto/build`. The first build downloads no dependencies (Pluto
-has none beyond the OTP standard library); subsequent builds are
-incremental.
+`~/.pluto/server/build` (`$PLUTO_HOME`). Pluto has no dependencies beyond
+the OTP standard library; later builds are incremental. See
+[PlutoServer.sh](pluto-server.md) for the full layout under `~/.pluto`.
+
+## Python venv
+
+All launchers share one venv at `.pluto-venv/` in the repository
+(override with `PLUTO_VENV`). The first launcher that needs it creates it
+and installs `requirements.txt`; it is reinstalled when
+`requirements.txt` changes or when `import mcp` fails. Concurrent
+launchers wait for each other.
 
 ## Verify the install
 
@@ -89,15 +101,13 @@ Three checks confirm the install is healthy:
 # 1. Server starts and responds
 ./PlutoServer.sh --daemon
 ./PlutoClient.sh ping
-# Expected: {"status":"pong","ts":...}
+# Expected: "Pluto <version> is up at 127.0.0.1:9202"
 
-# 2. Server reports the version you just built
+# 2. Server reports the version you just built, and its release is intact
 ./PlutoServer.sh --status
-# Expected: STATUS: ONLINE, Version: 0.2.8 (or current)
 
-# 3. Tests pass
-python3 -m pytest tests/test_agent_friend.py
-# Expected: 42 passed, 1 skipped
+# 3. Launcher tests pass (no server needed)
+.pluto-venv/bin/python -m pytest tests/test_launchers.py -q
 ```
 
 If any of these fail, see [Troubleshooting](#troubleshooting) below.
@@ -112,12 +122,13 @@ All Pluto components read network settings from
   "pluto_server": {
     "host_ip": "127.0.0.1",
     "host_tcp_port": 9200,
-    "host_http_port": 9201
+    "host_http_port": 9202
   }
 }
 ```
 
-The defaults bind to localhost only. If you want Pluto reachable on the
+Without the file, every launcher uses 127.0.0.1, 9200 and 9202. The
+defaults bind to localhost only. If you want Pluto reachable on the
 LAN, set `host_ip` to your interface address — but read
 [CONSENT.md](../../CONSENT.md) first; an open Pluto port lets any client
 inject prompts into the agents you've wrapped.
@@ -125,6 +136,8 @@ inject prompts into the agents you've wrapped.
 Environment overrides take precedence over the config file:
 
 - `PLUTO_HOST`, `PLUTO_PORT`, `PLUTO_HTTP_PORT`
+- `PLUTO_CONFIG` (another config file), `PLUTO_HOME` (default `~/.pluto`),
+  `PLUTO_VENV` (default `.pluto-venv`)
 
 ## Troubleshooting
 
@@ -132,27 +145,28 @@ Environment overrides take precedence over the config file:
 `/usr/local/bin`; check it's on your `PATH`. On macOS with Homebrew,
 `brew install rebar3` is the most reliable form.
 
-**`Erlang/OTP version too old`** — Pluto needs OTP 26 or newer for the
-binary patterns and JSON parsing it uses. Distros sometimes ship 24/25;
-in that case install via Homebrew/kerl/asdf.
+**`Erlang/OTP version too old`** — Pluto needs OTP 27 or newer (it uses
+the `json` module). Distros sometimes ship older releases; install via
+Homebrew/kerl/asdf.
 
-**`./PlutoServer.sh --daemon` hangs** — almost always a stale EPMD
-registration from a previous beam crash. Run `./PlutoServer.sh --kill`,
-which now detects this case explicitly (since v0.2.7) and clears the
-stale entry.
+**`./PlutoServer.sh --daemon` times out** — it prints the tail of the
+server log. A stale epmd entry is reported by name; `--force` clears it
+when no other Erlang node is registered.
 
 **`./PlutoServer.sh --status` shows the wrong version** — the build
-directory holds a release dir per version (`releases/0.2.6/`,
-`releases/0.2.8/`, …). v0.2.7+ auto-cleans on version mismatch; if you
-hit it on an older checkout, run `./PlutoServer.sh --clean` then rebuild.
+auto-cleans when the source version differs from the built release; run
+`./PlutoServer.sh --clean` then rebuild if in doubt.
 
-**Port already in use** — change `host_tcp_port` / `host_http_port` in
-`config/pluto_config.json`, or set `PLUTO_PORT` / `PLUTO_HTTP_PORT` in
-your environment, then restart.
+**Port already in use** — the start refuses and names the process.
+Change `host_tcp_port` / `host_http_port` in `config/pluto_config.json`,
+or set `PLUTO_PORT` / `PLUTO_HTTP_PORT` for a separate instance.
 
-**Python import errors** — the client lives in `src_py/`; run from the
-repo root or set `PYTHONPATH=src_py`. The `PlutoClient.sh` /
-`PlutoAgentFriend.sh` wrappers handle this for you.
+**MCP tools fail with "Connection closed"** — the adapter's venv is
+broken. Run any launcher (for example
+`./PlutoMCPFriend.sh --agent-id x --no-launch`): it rebuilds
+`.pluto-venv` and repairs the repo `.mcp.json`. Global configs
+(`~/.claude.json`, `~/.copilot/mcp-config.json`, `~/.gemini/settings.json`)
+that still point at `/tmp/pluto/.venv` are reported, not edited.
 
 ## What to read next
 

@@ -22,7 +22,13 @@ def build(*, python: str, entry: str, agent_id: str, host: str, port: str,
     common = ["--agent-id", agent_id, "--host", host, "--http-port", str(port)]
 
     def server(args: list) -> dict:
-        env = {k: "${%s}" % k for k in _CLAUDE_ENV} if framework == "claude" else {}
+        # ${VAR:-} so a host that does not set the variable expands it to
+        # "" (push disabled) instead of passing the literal through.
+        env = ({k: "${%s:-}" % k for k in _CLAUDE_ENV}
+               if framework == "claude" else {})
+        # Lets the Pluto adapter cap blocking calls below this host's
+        # tool timeout (Copilot CLI: 30 s).
+        env["PLUTO_MCP_CLIENT"] = framework
         if home:
             env["PLUTO_SMARTTASKS_HOME"] = home
         out = {"command": python, "args": args, "env": env}

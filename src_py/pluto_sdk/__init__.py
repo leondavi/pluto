@@ -18,7 +18,7 @@ in the sibling module ``pluto_client_def``. Existing code that imports
 from ``pluto_client`` keeps working; that module re-exports this API.
 """
 
-from pluto_sdk.errors import PlutoError
+from pluto_sdk.errors import PlutoError, SessionLostError
 from pluto_sdk.guide import generate_agent_guide
 from pluto_sdk.http_client import PlutoHttpClient
 from pluto_sdk.http_pool import HTTPConnectionPool
@@ -32,6 +32,7 @@ __all__ = [
     "PlutoError",
     "PlutoHttpClient",
     "PlutoJobsClient",
+    "SessionLostError",
     "generate_agent_guide",
     "write_snapshot_files",
 ]

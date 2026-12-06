@@ -17,7 +17,6 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 import unittest
 
@@ -387,12 +386,11 @@ class TestMessageFormatting(unittest.TestCase):
         self.assertIn("from b", result)
 
     def test_format_unknown_event(self):
-        """Unknown/infrastructure events are silently skipped."""
+        """Infrastructure events are skipped; nothing left renders as ""
+        (never a bare header, which would be typed as an empty prompt)."""
         messages = [{"event": "delivery_ack", "data": "hello"}]
         result = MessageFormatter.format(messages)
-        self.assertNotIn("delivery_ack", result)
-        # Only the header should remain
-        self.assertIn("Pluto coordination msgs", result)
+        self.assertEqual(result, "")
 
     def test_format_filters_ack_keeps_real(self):
         """Formatter skips acks but keeps actionable messages."""
@@ -606,12 +604,9 @@ class TestPlutoConfig(unittest.TestCase):
 class TestPlutoServerStatus(unittest.TestCase):
     """Test Pluto server status check."""
 
-    def test_check_status_returns_dict_or_none(self):
-        # This tests against the real server if running, or returns None
-        result = check_pluto_status("localhost", 9001)
-        if result is not None:
-            self.assertIn("status", result)
-        # If None, server is just not running — that's OK
+    def test_check_status_unreachable_returns_none(self):
+        # Port 1 is never a Pluto server; never probe the real one here.
+        self.assertIsNone(check_pluto_status("127.0.0.1", 1))
 
 
 class TestBashScript(unittest.TestCase):
@@ -652,54 +647,48 @@ class TestBashScript(unittest.TestCase):
 
 class TestIntegrationWithEchoAgent(unittest.TestCase):
     """
-    Integration test: use PlutoConnection and MessageFormatter with
-    the real Pluto server.
-
-    Requires the Pluto server to be running.
+    Integration test: PlutoConnection and MessageFormatter against a
+    private Pluto server on spare ports (never the configured one).
     """
 
     def test_pluto_connect_and_format(self):
         """Test PlutoConnection lifecycle and MessageFormatter together."""
-        # Check if Pluto server is running
-        status = check_pluto_status("localhost", 9001)
-        if status is None:
-            self.skipTest("Pluto server not running")
+        import shutil
+        import tempfile
+        ebin = os.path.join(_PROJECT, "src_erl", "_build", "default", "lib",
+                            "pluto", "ebin")
+        if not (shutil.which("erl") and os.path.isdir(ebin)):
+            self.skipTest("erl or compiled ebin not available")
+        sys.path.insert(0, _THIS_DIR)
+        from smart_tasks_server import Server
+        base = tempfile.mkdtemp(prefix="pluto-af-")
+        srv = Server(base).start()
+        try:
+            agent_id = f"test-friend-{int(time.time())}"
+            conn = PlutoConnection(agent_id=agent_id, host="127.0.0.1",
+                                   http_port=srv.port)
+            self.assertTrue(conn.connect(), "Should connect to Pluto")
+            self.assertTrue(conn.connected)
 
-        agent_id = f"test-friend-{int(time.time())}"
-        conn = PlutoConnection(
-            agent_id=agent_id,
-            host="localhost",
-            http_port=9001,
-        )
+            from pluto_client import PlutoHttpClient
+            checker = PlutoHttpClient(host="127.0.0.1", http_port=srv.port,
+                                      agent_id="test-checker")
+            checker.register()
+            self.assertIn(agent_id, checker.list_agents())
+            checker.unregister()
 
-        # Connect
-        self.assertTrue(conn.connect(), "Should connect to Pluto")
-        self.assertTrue(conn.connected)
+            formatted = MessageFormatter.format([{
+                "event": "message", "from": "test-sender",
+                "payload": {"action": "test", "value": 42},
+            }])
+            self.assertIn("test-sender", formatted)
+            self.assertIn("42", formatted)
 
-        # Verify registration via a second client
-        from pluto_client import PlutoHttpClient
-        checker = PlutoHttpClient(
-            host="localhost", http_port=9001,
-            agent_id=f"test-checker-{int(time.time())}",
-        )
-        checker.register()
-        agents = checker.list_agents()
-        self.assertIn(agent_id, agents)
-        checker.unregister()
-
-        # Test MessageFormatter
-        test_msg = {
-            "event": "message",
-            "from": "test-sender",
-            "payload": {"action": "test", "value": 42},
-        }
-        formatted = MessageFormatter.format([test_msg])
-        self.assertIn("test-sender", formatted)
-        self.assertIn("42", formatted)
-
-        # Disconnect
-        conn.disconnect()
-        self.assertFalse(conn.connected)
+            conn.disconnect()
+            self.assertFalse(conn.connected)
+        finally:
+            srv.kill()
+            shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":

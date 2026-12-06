@@ -3,346 +3,206 @@
 # PlutoServer.sh — Build, run, and manage the Pluto coordination server.
 #
 # Usage:
-#   ./PlutoServer.sh              Start the server in the foreground
-#   ./PlutoServer.sh --daemon     Start the server in the background
-#   ./PlutoServer.sh --kill       Stop a running daemon
-#   ./PlutoServer.sh --status     Check if the server is running
-#   ./PlutoServer.sh --stats      Print runtime statistics (messages, locks, etc.)
-#   ./PlutoServer.sh --build      Build only (compile + release)
-#   ./PlutoServer.sh --clean      Clean build artefacts
-#   ./PlutoServer.sh --console    Start an interactive Erlang shell
-#   ./PlutoServer.sh --version    Print the version and exit
+#   ./PlutoServer.sh                    Start in the foreground
+#   ./PlutoServer.sh --daemon           Start in the background
+#   ./PlutoServer.sh --kill             Stop this instance
+#   ./PlutoServer.sh --status           Show status (and release integrity)
+#   ./PlutoServer.sh --stats            Runtime statistics
+#   ./PlutoServer.sh --remote-console   Erlang shell attached to the running node
+#   ./PlutoServer.sh --help             Everything else
 #
-# The rebar3 build and release are placed under /tmp/pluto/build to keep
-# the source tree clean.
+# Everything durable lives under $PLUTO_HOME (default ~/.pluto), one
+# directory per instance: ~/.pluto/server for the ports in
+# config/pluto_config.json, ~/.pluto/server-<tcpport> for any other
+# PLUTO_PORT. Instances never share a build, node name, pid file or state.
 # ===========================================================================
 
 set -euo pipefail
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PLUTO_VERSION="$(head -1 "${SCRIPT_DIR}/VERSION.md" | tr -d '[:space:]')"
+PLUTO_LOG_TAG="pluto"
+# shellcheck source=src_sh/pluto_common.sh
+. "${SCRIPT_DIR}/src_sh/pluto_common.sh"
+
 SRC_DIR="${SCRIPT_DIR}/src_erl"
-BUILD_DIR="/tmp/pluto/build"
-REL_DIR="${BUILD_DIR}/_build/default/rel/pluto"
-PID_FILE="/tmp/pluto/pluto.pid"
 PING_TOOL="${SCRIPT_DIR}/src_py/utils/ping.py"
 INFO_TOOL="${SCRIPT_DIR}/src_py/utils/server_info.py"
 STATS_TOOL="${SCRIPT_DIR}/src_py/utils/server_stats.py"
-CONFIG_FILE="${SCRIPT_DIR}/config/pluto_config.json"
+MIN_OTP=27      # the server uses the json module (OTP 27+)
 
-# ── Config loader ─────────────────────────────────────────────────────────────
-# Read a single key from config/pluto_config.json's "pluto_server" section,
-# with a fallback default. Keeps PlutoServer.sh in sync with PlutoAgentFriend.sh
-# and the Erlang server, which all read the same file.
-read_config() {
-    local key="$1"
-    local default="$2"
-    if [[ -f "${CONFIG_FILE}" ]]; then
-        local val
-        val=$(python3 -c "
-import json
-try:
-    with open('${CONFIG_FILE}') as f:
-        c = json.load(f)
-    print(c.get('pluto_server', {}).get('${key}', ''))
-except Exception:
-    pass
-" 2>/dev/null)
-        if [[ -n "${val}" ]]; then
-            echo "${val}"
-            return
-        fi
-    fi
-    echo "${default}"
-}
+# ── Instance layout ─────────────────────────────────────────────────────────
+pluto_load_config
+PLUTO_HOST="${PLUTO_HOST:-${PLUTO_CFG_HOST}}"
+PLUTO_PORT="${PLUTO_PORT:-${PLUTO_CFG_TCP_PORT}}"
+PLUTO_HTTP_PORT="${PLUTO_HTTP_PORT:-${PLUTO_CFG_HTTP_PORT}}"
+require_port PLUTO_PORT "${PLUTO_PORT}"
+require_port PLUTO_HTTP_PORT "${PLUTO_HTTP_PORT}"
 
-# Load network settings once. Env vars (PLUTO_HOST/PLUTO_PORT/PLUTO_HTTP_PORT)
-# still override, matching the rest of the codebase.
-PLUTO_HOST="${PLUTO_HOST:-$(read_config host_ip 127.0.0.1)}"
-PLUTO_PORT="${PLUTO_PORT:-$(read_config host_tcp_port 9200)}"
-PLUTO_HTTP_PORT="${PLUTO_HTTP_PORT:-$(read_config host_http_port 9201)}"
+if [[ "${PLUTO_PORT}" == "${PLUTO_CFG_TCP_PORT}" ]]; then
+    DEFAULT_INSTANCE=true
+    NODE_SHORT="pluto"
+    INSTANCE_DIR="${PLUTO_HOME}/server"
+else
+    DEFAULT_INSTANCE=false
+    NODE_SHORT="pluto_${PLUTO_PORT}"
+    INSTANCE_DIR="${PLUTO_HOME}/server-${PLUTO_PORT}"
+fi
+NODE_NAME="${NODE_SHORT}@${PLUTO_HOST}"
+# Contract with the server: persistence in $PLUTO_STATE_DIR/state, event
+# log in $PLUTO_STATE_DIR/events.
+PLUTO_STATE_DIR="${PLUTO_STATE_DIR:-${INSTANCE_DIR}}"
+BUILD_DIR="${INSTANCE_DIR}/build"
+REL_DIR="${BUILD_DIR}/_build/default/rel/pluto"
+RUN_DIR="${INSTANCE_DIR}/run"
+LOG_DIR="${INSTANCE_DIR}/log"
+PID_FILE="${RUN_DIR}/pluto.pid"
+VM_ARGS="${RUN_DIR}/vm.args"
+PIPE_DIR="${RUN_DIR}/pipe/"
+FORCE=false
 
-# ── Colours ───────────────────────────────────────────────────────────────────
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[0;33m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m' # No Colour
+# Environment every bin/pluto invocation gets: per-instance vm.args (node
+# name + cookie), run_erl pipe and log dirs, and the server settings.
+REL_ENV=(
+    "VMARGS_PATH=${VM_ARGS}" "PIPE_DIR=${PIPE_DIR}" "RUNNER_LOG_DIR=${LOG_DIR}"
+    "PLUTO_CONFIG=${PLUTO_CONFIG_FILE}" "PLUTO_SRC_PY=${SCRIPT_DIR}/src_py"
+    "PLUTO_HOST=${PLUTO_HOST}" "PLUTO_PORT=${PLUTO_PORT}"
+    "PLUTO_HTTP_PORT=${PLUTO_HTTP_PORT}" "PLUTO_STATE_DIR=${PLUTO_STATE_DIR}"
+    "ERL_EPMD_ADDRESS=${PLUTO_HOST}"
+)
+rel() { env "${REL_ENV[@]}" "${REL_DIR}/bin/pluto" "$@"; }
 
-# ── Helper functions ──────────────────────────────────────────────────────────
+# ── Helpers ─────────────────────────────────────────────────────────────────
 
-info()  { echo -e "${CYAN}[pluto]${NC} $*"; }
-ok()    { echo -e "${GREEN}[pluto]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[pluto]${NC} $*"; }
-err()   { echo -e "${RED}[pluto]${NC} $*" >&2; }
-
-# Run a command with a hard timeout, portable across macOS and Linux.
-# Usage: run_with_timeout <secs> <cmd> [args...]
-# Returns the command's exit code, or 124 if it timed out.
+# run_with_timeout <secs> <cmd...> — exit code of cmd, 124-ish on timeout.
 run_with_timeout() {
     local secs="$1"; shift
     "$@" &
     local cmd_pid=$!
     ( sleep "${secs}" && kill -TERM "${cmd_pid}" 2>/dev/null ) &
-    local watcher_pid=$!
-    local rc=0
-    if wait "${cmd_pid}" 2>/dev/null; then
-        rc=$?
-    else
-        rc=$?
-    fi
-    kill "${watcher_pid}" 2>/dev/null || true
-    wait "${watcher_pid}" 2>/dev/null || true
-    return ${rc}
+    local watcher=$! rc=0
+    wait "${cmd_pid}" 2>/dev/null || rc=$?
+    kill "${watcher}" 2>/dev/null || true
+    wait "${watcher}" 2>/dev/null || true
+    return "${rc}"
 }
 
-# Check whether the EPMD registration for 'pluto' is stale (registered but
-# nothing actually listening on the node's distribution port).
-# Returns 0 if stale, 1 if alive or no registration.
-epmd_pluto_is_stale() {
-    command -v epmd &>/dev/null || return 1
-    local line
-    line=$(epmd -names 2>/dev/null | grep '^name pluto ' || true)
-    [[ -z "${line}" ]] && return 1
-    local epmd_port
-    epmd_port=$(echo "${line}" | awk '{print $NF}')
-    [[ -z "${epmd_port}" ]] && return 1
-    # If lsof shows nothing listening on that port, the registration is stale.
-    if ! lsof -ti -i ":${epmd_port}" -sTCP:LISTEN &>/dev/null; then
-        return 0
-    fi
-    return 1
+pluto_ping() {
+    python3 "${PING_TOOL}" -q --host "${PLUTO_HOST}" --port "${PLUTO_PORT}" \
+        --timeout "${1:-2}" >/dev/null 2>&1
 }
 
-# Forcibly clear a stale 'pluto' registration from EPMD without invoking
-# the release's graceful stop (which would hang RPC'ing a dead node).
-clear_stale_epmd() {
-    info "Clearing stale 'pluto' registration from epmd ..."
-    epmd -kill 2>/dev/null || true
-    sleep 0.3
-    if epmd -names 2>/dev/null | grep -q '^name pluto '; then
-        pkill -x epmd 2>/dev/null || true
-        sleep 0.3
+# PIDs listening on a TCP port (never clients connected to it).
+listen_pids() {
+    lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | sort -u || true
+}
+
+pid_cmd() { ps -o command= -p "$1" 2>/dev/null || true; }
+
+# True only for the BEAM of *this* instance: the command line must carry
+# "-name <our node>" and come from a Pluto release. Guards every signal
+# this script sends against client processes and recycled PIDs.
+is_our_beam() {
+    local cmd
+    is_uint "$1" || return 1
+    cmd=$(pid_cmd "$1")
+    [[ " ${cmd} " == *" -name ${NODE_NAME} "* && "${cmd}" == *"/rel/pluto/"* ]]
+}
+
+# PID of this instance's running BEAM, or nothing.
+server_pid() {
+    local pid
+    for pid in $(listen_pids "${PLUTO_PORT}"); do
+        is_our_beam "${pid}" && { echo "${pid}"; return 0; }
+    done
+    if [[ -x "${REL_DIR}/bin/pluto" && -f "${VM_ARGS}" ]]; then
+        pid=$(run_with_timeout 5 rel pid 2>/dev/null | tail -1 || true)
+        is_our_beam "${pid}" && echo "${pid}"
     fi
+    return 0
+}
+
+# Release root of a running BEAM, from its "-boot <root>/releases/..." arg.
+release_root_of() {
+    local w prev=""
+    for w in $(pid_cmd "$1"); do
+        if [[ "${prev}" == "-boot" ]]; then echo "${w%%/releases/*}"; return 0; fi
+        prev="${w}"
+    done
+}
+
+# TERM, wait up to 10 s, then KILL. Only ever called on is_our_beam PIDs.
+stop_pid() {
+    local pid="$1" i
+    kill -TERM "${pid}" 2>/dev/null || return 0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        kill -0 "${pid}" 2>/dev/null || return 0
+        sleep 0.5
+    done
+    warn "pid ${pid} ignored SIGTERM; sending SIGKILL."
+    kill -KILL "${pid}" 2>/dev/null || true
+}
+
+# Names registered with epmd (empty when epmd is not running).
+epmd_names() {
+    command -v epmd >/dev/null 2>&1 || return 0
+    epmd -names 2>/dev/null | awk '$1 == "name" {print $2 " " $NF}' || true
 }
 
 warn_if_exposed() {
-    case "${PLUTO_HOST}" in
-        127.*|::1|localhost) return 0 ;;
-    esac
+    case "${PLUTO_HOST}" in 127.*|::1|localhost) return 0 ;; esac
     echo ""
-    echo -e "${RED}╔══════════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${RED}║  ⚠  PLUTO IS EXPOSED TO THE NETWORK                              ║${NC}"
-    echo -e "${RED}╚══════════════════════════════════════════════════════════════════╝${NC}"
-    echo -e "  host_ip = ${BOLD}${PLUTO_HOST}${NC}  (TCP ${PLUTO_PORT}, HTTP ${PLUTO_HTTP_PORT})"
-    echo ""
-    echo -e "  Pluto will accept connections from ${BOLD}any host that can reach this${NC}"
-    echo -e "  ${BOLD}machine${NC} on those ports — your LAN, Wi-Fi, or the public internet"
-    echo -e "  (depending on your firewall). Pluto's auth is session-token-based"
-    echo -e "  and is not designed to be hardened against untrusted networks."
-    echo ""
-    echo -e "  To restrict to this host only, set:"
-    echo -e "    ${CYAN}\"host_ip\": \"127.0.0.1\"${NC}  in ${CYAN}config/pluto_config.json${NC}"
+    echo "${RED}PLUTO IS EXPOSED TO THE NETWORK${NC}  host_ip = ${BOLD}${PLUTO_HOST}${NC} (TCP ${PLUTO_PORT}, HTTP ${PLUTO_HTTP_PORT})"
+    echo "  Any host that can reach this machine on those ports can connect. Pluto's"
+    echo "  session-token auth is not hardened against untrusted networks. To restrict"
+    echo "  it to this host set ${CYAN}\"host_ip\": \"127.0.0.1\"${NC} in config/pluto_config.json."
     echo ""
 }
 
 show_disclaimer() {
-    echo -e "${YELLOW}╔══════════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${YELLOW}║  DISCLAIMER & LIABILITY NOTICE                                   ║${NC}"
-    echo -e "${YELLOW}╚══════════════════════════════════════════════════════════════════╝${NC}"
-    echo -e "  Pluto is provided ${BOLD}as-is${NC} for research and development purposes only,"
-    echo -e "  with no warranty of any kind. The repository maintainers and developers"
-    echo -e "  bear ${BOLD}no responsibility or liability${NC} for any damages, losses, security"
-    echo -e "  incidents, or harm arising from the use or misuse of this software."
-    echo ""
-    echo -e "  ${BOLD}You, the user, are solely responsible${NC} for any harm, damage, data loss,"
-    echo -e "  security incident, or other issue caused by running this server —"
-    echo -e "  including exposing it to untrusted networks, granting agents access to"
-    echo -e "  sensitive resources, or coordinating agents that take destructive actions."
-    echo ""
-    echo -e "  Pluto is built with positive intentions for legitimate multi-agent R&D."
-    echo -e "  Code injection is a powerful action — inspect and understand the tool"
-    echo -e "  before use. Run only in environments you own and control."
-    echo -e "  See ${CYAN}CONSENT.md${NC} and ${CYAN}README.md${NC} for the full disclaimer."
+    echo "${YELLOW}DISCLAIMER & LIABILITY NOTICE${NC}"
+    echo "  Pluto is provided ${BOLD}as-is${NC} for research and development purposes only,"
+    echo "  with no warranty of any kind. The maintainers bear ${BOLD}no responsibility or"
+    echo "  liability${NC} for damages, losses, security incidents, or harm arising from"
+    echo "  its use or misuse. ${BOLD}You are solely responsible${NC} for what happens when you"
+    echo "  run this server: exposing it to networks, granting agents access to"
+    echo "  resources, or coordinating agents that take destructive actions."
+    echo "  Code injection is a powerful action; run only in environments you own."
+    echo "  See ${CYAN}CONSENT.md${NC} and ${CYAN}README.md${NC} for the full disclaimer."
     echo ""
 }
 
-# Ping the Pluto server via the Python utility (OS-independent).
-# Returns 0 if the server responds with "pong", 1 otherwise.
-pluto_ping() {
-    python3 "${PING_TOOL}" -q --host "${PLUTO_HOST}" --port "${PLUTO_PORT}" --timeout "${1:-2}" 2>/dev/null
-}
+# ── Build ───────────────────────────────────────────────────────────────────
 
-# Check that rebar3 is on the PATH
-require_rebar3() {
-    if ! command -v rebar3 &>/dev/null; then
-        err "rebar3 not found on PATH.  Please install it first."
-        err "  https://rebar3.org/docs/getting-started/"
-        exit 1
+check_build_deps() {
+    pluto_require_cmds rsync erl rebar3
+    local otp
+    otp=$(erl -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().' 2>/dev/null || true)
+    if is_uint "${otp}" && (( otp < MIN_OTP )); then
+        die "Erlang/OTP ${otp} found; Pluto needs OTP ${MIN_OTP}+ (./PlutoInstall.sh)."
     fi
 }
 
-# Find PIDs of processes holding the Pluto TCP port or matching beam.
-# Returns space-separated PIDs (may be empty).
-find_pluto_pids() {
-    local pids=""
-    # Primary: find process holding the configured TCP port
-    local port_pids
-    port_pids=$(lsof -ti :${PLUTO_PORT} 2>/dev/null || true)
-    if [[ -n "${port_pids}" ]]; then
-        pids="${port_pids}"
-    fi
-    # Secondary: find beam processes (covers cases where port isn't bound yet)
-    local beam_pids
-    beam_pids=$(pgrep -f 'beam.*pluto' 2>/dev/null || true)
-    if [[ -n "${beam_pids}" ]]; then
-        pids="${pids:+${pids} }${beam_pids}"
-    fi
-    # Deduplicate
-    echo "${pids}" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//'
+get_built_version() {
+    [[ -d "${REL_DIR}/releases" ]] || return 0
+    ls -1 "${REL_DIR}/releases" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+        | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true
 }
 
-# Check if another Erlang node named 'pluto' is already running.
-# If so, try to auto-fix by killing stale processes/epmd entries.
-check_node_conflict() {
-    local epmd_conflict=false
-    local port_conflict=false
+clean_build() { rm -rf "${BUILD_DIR}/_build" "${BUILD_DIR}/.rebar3"; }
 
-    if command -v epmd &>/dev/null && epmd -names 2>/dev/null | grep -q '^name pluto '; then
-        epmd_conflict=true
+# Compile and assemble the release into this instance's build dir.
+# Callers make sure the instance is not running first.
+do_build() {
+    check_build_deps
+    local source_ver="${PLUTO_VERSION#v}" built_ver
+    built_ver=$(get_built_version)
+    if [[ -n "${built_ver}" && "${built_ver}" != "${source_ver}" ]]; then
+        warn "Built release ${built_ver} differs from source ${source_ver}; rebuilding from scratch."
+        clean_build
     fi
-
-    if lsof -ti :${PLUTO_PORT} &>/dev/null; then
-        port_conflict=true
-    fi
-
-    if ! $epmd_conflict && ! $port_conflict; then
-        return 0  # no conflict
-    fi
-
-    # Stale EPMD without a live process: clear it directly, do NOT call
-    # `pluto stop` (it RPCs the node and hangs forever on a dead port).
-    if $epmd_conflict && ! $port_conflict && epmd_pluto_is_stale; then
-        warn "Stale 'pluto' registration in epmd with no live process."
-        clear_stale_epmd
-        if epmd -names 2>/dev/null | grep -q '^name pluto '; then
-            err "Could not clear stale epmd entry."
-            return 1
-        fi
-        ok "Stale epmd entry cleared."
-        return 0
-    fi
-
-    $epmd_conflict && warn "An Erlang node named 'pluto' is already registered with epmd."
-    $port_conflict && warn "Port ${PLUTO_PORT} is already in use."
-
-    # Find and kill all Pluto-related processes
-    local pids
-    pids=$(find_pluto_pids)
-
-    if [[ -n "${pids}" ]]; then
-        warn "Pluto processes found (PID: ${pids// /, }). Stopping ..."
-
-        # Try graceful stop first, but never wait more than 5 s — `pluto stop`
-        # uses Erlang distribution and will block forever if the node is unreachable.
-        if [[ -x "${REL_DIR}/bin/pluto" ]]; then
-            run_with_timeout 5 "${REL_DIR}/bin/pluto" stop &>/dev/null || true
-            sleep 1
-        fi
-
-        # Force-kill if still around
-        pids=$(find_pluto_pids)
-        if [[ -n "${pids}" ]]; then
-            echo "${pids}" | xargs kill -9 2>/dev/null || true
-            sleep 1
-        fi
-    fi
-
-    # Clean up stale epmd registration
-    if command -v epmd &>/dev/null && epmd -names 2>/dev/null | grep -q '^name pluto '; then
-        clear_stale_epmd
-    fi
-
-    # Verify cleanup succeeded
-    local still_epmd=false still_port=false
-    if command -v epmd &>/dev/null && epmd -names 2>/dev/null | grep -q 'name pluto '; then
-        still_epmd=true
-    fi
-    if lsof -ti :${PLUTO_PORT} &>/dev/null; then
-        still_port=true
-    fi
-
-    if $still_epmd || $still_port; then
-        echo
-        err "════════════════════════════════════════════════════════════════"
-        err "Failed to clean up the previous Pluto instance."
-        $still_port && err "  Port ${PLUTO_PORT} is still in use."
-        $still_epmd && err "  'pluto' node is still in epmd."
-        err ""
-        err "Please run these commands manually:"
-        err "  ${CYAN}kill -9 \$(lsof -ti :${PLUTO_PORT})${NC}"
-        err "  ${CYAN}pkill -x epmd${NC}"
-        err "════════════════════════════════════════════════════════════════"
-        echo
-        return 1
-    fi
-
-    ok "Previous Pluto instance cleaned up."
-    return 0
-}
-
-# Synchronise the Erlang source into the build directory.
-# We use rsync so that rebar3's _build cache is preserved between runs.
-sync_source() {
     info "Syncing source to ${BUILD_DIR} ..."
     mkdir -p "${BUILD_DIR}"
-    rsync -a --delete \
-        --exclude '_build' \
-        --exclude '.rebar3' \
-        "${SRC_DIR}/" "${BUILD_DIR}/"
-}
-
-# Detect the version of the currently-built release (if any).
-# Echoes the highest-numbered release directory name, or empty if no build.
-get_built_version() {
-    if [[ ! -d "${REL_DIR}/releases" ]]; then
-        return
-    fi
-    ls -1 "${REL_DIR}/releases" 2>/dev/null \
-        | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
-        | sort -V | tail -1
-}
-
-# If the source version (from VERSION.md) differs from the built release,
-# wipe stale build artefacts so do_build produces a fresh release that
-# matches the source. Stale releases dirs (e.g. releases/0.2.6 when source
-# is 0.2.7) can otherwise leave the runtime confused about which version
-# to boot.
-auto_clean_if_stale() {
-    local source_ver="${PLUTO_VERSION#v}"
-    local built_ver
-    built_ver=$(get_built_version)
-
-    [[ -z "${built_ver}" ]] && return                        # nothing built yet
-    [[ "${source_ver}" == "${built_ver}" ]] && return        # already in sync
-
-    local sorted_top
-    sorted_top=$(printf '%s\n%s\n' "${source_ver}" "${built_ver}" | sort -V | tail -1)
-    if [[ "${sorted_top}" == "${source_ver}" ]]; then
-        warn "Source ${source_ver} is newer than built ${built_ver} — auto-cleaning."
-    else
-        warn "Source ${source_ver} differs from built ${built_ver} (downgrade) — auto-cleaning."
-    fi
-    cmd_clean
-}
-
-# Compile and build the release.
-do_build() {
-    require_rebar3
-    auto_clean_if_stale
-    sync_source
+    rsync -a --delete --exclude '_build' --exclude '.rebar3' "${SRC_DIR}/" "${BUILD_DIR}/"
     info "Compiling ..."
     (cd "${BUILD_DIR}" && rebar3 compile)
     info "Assembling release ..."
@@ -350,445 +210,409 @@ do_build() {
     ok "Build complete: ${REL_DIR}"
 }
 
-# Ensure the release exists; build if not.
-ensure_release() {
-    if [[ ! -x "${REL_DIR}/bin/pluto" ]]; then
-        warn "Release not found — building now ..."
-        do_build
-    fi
+# A release is usable when the start script and the code are both there.
+release_intact() { [[ -x "$1/bin/pluto" && -d "$1/lib" ]]; }
+
+# ── Start-up guards ─────────────────────────────────────────────────────────
+
+# Refuse to proceed while this instance is up. Never stops anything.
+refuse_if_running() {
+    pluto_ping 1 || return 0
+    local pid
+    pid=$(server_pid)
+    err "Pluto is already running on ${PLUTO_HOST}:${PLUTO_PORT}${pid:+ (pid ${pid})}."
+    err "Inspect it with --status or --remote-console. To restart, run --kill first."
+    exit 1
 }
 
-# ── Commands ──────────────────────────────────────────────────────────────────
-
-cmd_build() {
-    do_build
+# Ports and node name must be free before we start. Only a BEAM of this
+# instance is ever stopped here, and only with --force.
+check_conflicts() {
+    local port pid name eport
+    for port in "${PLUTO_PORT}" "${PLUTO_HTTP_PORT}"; do
+        for pid in $(listen_pids "${port}"); do
+            if is_our_beam "${pid}" && ${FORCE}; then
+                warn "Stopping unresponsive ${NODE_NAME} (pid ${pid}) on port ${port} (--force) ..."
+                stop_pid "${pid}"
+            elif is_our_beam "${pid}"; then
+                die "Port ${port} is held by an unresponsive ${NODE_NAME} (pid ${pid}). Stop it with --kill, or re-run with --force."
+            else
+                die "Port ${port} is in use by pid ${pid}: $(pid_cmd "${pid}" | cut -c1-100). Free it, or use other ports (PLUTO_PORT / PLUTO_HTTP_PORT)."
+            fi
+        done
+    done
+    while read -r name eport; do
+        [[ "${name}" == "${NODE_SHORT}" ]] || continue
+        [[ -n "$(listen_pids "${eport}")" ]] \
+            && die "Erlang node ${NODE_SHORT} is already registered with epmd (port ${eport}) but does not answer on ${PLUTO_PORT}. Stop it with --kill."
+        if ${FORCE} && [[ "$(epmd_names | wc -l | tr -d ' ')" == "1" ]]; then
+            warn "Clearing stale epmd registration for ${NODE_SHORT} (--force) ..."
+            epmd -kill >/dev/null 2>&1 || true
+        else
+            die "epmd holds a stale registration for ${NODE_SHORT}. Re-run with --force to clear it (only done when no other Erlang node is registered)."
+        fi
+    done < <(epmd_names)
 }
 
-# Convert a dotted-quad IPv4 string to an Erlang tuple, e.g.
-# "127.0.0.1" -> "{127,0,0,1}". Falls back to {127,0,0,1} if invalid.
-ip_to_erl_tuple() {
-    local ip="$1"
-    if [[ "${ip}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
-        echo "{${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]},${BASH_REMATCH[4]}}"
+# epmd should listen on PLUTO_HOST only. It is restarted only when no
+# Erlang node is registered; otherwise we just warn.
+check_epmd_binding() {
+    lsof -nP -iTCP:4369 -sTCP:LISTEN 2>/dev/null | grep -q '\*:4369' || return 0
+    if [[ -z "$(epmd_names)" ]]; then
+        info "Restarting idle epmd so it binds to ${PLUTO_HOST} ..."
+        epmd -kill >/dev/null 2>&1 || true
     else
-        warn "host_ip '${ip}' is not a dotted-quad IPv4 — falling back to {127,0,0,1} for dist binding." >&2
-        echo "{127,0,0,1}"
+        warn "epmd listens on all interfaces and other Erlang nodes use it; leaving it alone."
     fi
 }
 
-# Generate a fresh random Erlang cookie. Hex string from openssl, with a
-# /dev/urandom fallback for systems without openssl on PATH.
-generate_cookie() {
-    if command -v openssl &>/dev/null; then
-        openssl rand -hex 32
+# One-time copy of state written by launchers before v0.6.1 (/tmp/pluto)
+# into the default instance. The old copy is left in place.
+migrate_legacy_state() {
+    ${DEFAULT_INSTANCE} || return 0
+    local sub from to n
+    for sub in state events; do
+        from="${PLUTO_LEGACY_DIR}/${sub}"
+        to="${PLUTO_STATE_DIR}/${sub}"
+        [[ -d "${from}" && -n "$(ls -A "${from}" 2>/dev/null)" ]] || continue
+        [[ -d "${to}" && -n "$(ls -A "${to}" 2>/dev/null)" ]] && continue
+        mkdir -p "${to}"
+        cp -Rp "${from}/." "${to}/"
+        n=$(find "${to}" -type f | wc -l | tr -d ' ')
+        ok "Migrated ${n} file(s) from ${from} to ${to} (one-time; the old copy is kept)."
+    done
+}
+
+# Write this instance's vm.args: node name, fresh cookie (a leaked cookie
+# dies with the next restart), dist listener bound to PLUTO_HOST.
+write_vm_args() {
+    local tuple="{127,0,0,1}" cookie
+    if [[ "${PLUTO_HOST}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        tuple="{${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]},${BASH_REMATCH[4]}}"
     else
-        head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n'
+        warn "host_ip '${PLUTO_HOST}' is not an IPv4 address; binding distribution to 127.0.0.1."
     fi
-}
-
-# Rewrite the active vm.args (the one used at runtime by bin/pluto) with
-# a freshly generated cookie and a dist-bind tuple derived from
-# PLUTO_HOST. Called on every start, so a leaked cookie is invalidated as
-# soon as the server is restarted.
-regenerate_vm_args() {
-    local vm_args
-    vm_args=$(find "${REL_DIR}/releases" -name vm.args -type f 2>/dev/null | head -1)
-    if [[ -z "${vm_args}" ]]; then
-        warn "Could not locate release vm.args under ${REL_DIR}/releases — skipping regeneration."
-        return 0
+    if command -v openssl >/dev/null 2>&1; then
+        cookie=$(openssl rand -hex 32)
+    else
+        cookie=$(head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n')
     fi
-    local cookie tuple
-    cookie=$(generate_cookie)
-    tuple=$(ip_to_erl_tuple "${PLUTO_HOST}")
-    cat > "${vm_args}" <<EOF
-## Auto-generated by PlutoServer.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ).
-## Regenerated on every start — do not edit by hand; edits are lost.
--name pluto@${PLUTO_HOST}
+    mkdir -p "${RUN_DIR}"
+    ( umask 077; cat > "${VM_ARGS}" <<EOF
+## Written by PlutoServer.sh on every start; edits are lost.
+-name ${NODE_NAME}
 -setcookie ${cookie}
 -kernel inet_dist_use_interface ${tuple}
 +P 1048576
 +Q 65536
 -smp auto
 EOF
-    chmod 600 "${vm_args}"
-    info "Regenerated ${vm_args} (fresh cookie, dist bound to ${tuple})."
+    )
 }
 
-# Bind EPMD to PLUTO_HOST so the Erlang Port Mapper Daemon does not
-# accept registrations from off-host. EPMD reads ERL_EPMD_ADDRESS at
-# startup; if it is already running with a different bind, kill it so
-# the new BEAM forks a fresh epmd with the right address.
-setup_epmd_binding() {
-    export ERL_EPMD_ADDRESS="${PLUTO_HOST}"
-    # If epmd is already running and bound to a wildcard address, kill
-    # it so the next BEAM start spawns a fresh one with the new env var.
-    # `epmd -kill` is local-only and a no-op when nothing is running.
-    if command -v epmd &>/dev/null; then
-        if lsof -nP -iTCP:4369 -sTCP:LISTEN 2>/dev/null | grep -q '\*:4369'; then
-            info "Re-binding epmd to ${PLUTO_HOST} (was on wildcard) ..."
-            epmd -kill &>/dev/null || true
-        fi
-    fi
+# Everything a start needs, in an order that cannot hurt a running server:
+# refuse if up, check deps and conflicts, and only then build.
+prepare_start() {
+    refuse_if_running
+    pluto_require_cmds lsof
+    check_conflicts
+    do_build
+    migrate_legacy_state
+    mkdir -p "${PLUTO_STATE_DIR}/state" "${PLUTO_STATE_DIR}/events" "${LOG_DIR}" "${PIPE_DIR}"
+    write_vm_args
+    check_epmd_binding
 }
 
-cmd_clean() {
-    info "Cleaning build directory ..."
-    rm -rf "${BUILD_DIR}/_build" "${BUILD_DIR}/.rebar3"
-    ok "Clean."
+print_log_tail() {
+    local f
+    for f in "${LOG_DIR}/launcher.log" $(ls -t "${LOG_DIR}"/erlang.log.* 2>/dev/null | head -1); do
+        [[ -s "${f}" ]] || continue
+        err "Last lines of ${f}:"
+        tail -n 25 "${f}" | sed 's/^/    /' >&2
+    done
 }
+
+# ── Commands ────────────────────────────────────────────────────────────────
 
 cmd_start_foreground() {
     show_disclaimer
     warn_if_exposed
-    do_build
-    if ! check_node_conflict; then
-        err "Cannot start — another Pluto node is already running."
-        exit 1
-    fi
-    regenerate_vm_args
-    setup_epmd_binding
-    info "Starting Pluto server (foreground) ..."
-    PLUTO_CONFIG="${CONFIG_FILE}" PLUTO_SRC_PY="${SCRIPT_DIR}/src_py" exec "${REL_DIR}/bin/pluto" foreground
+    prepare_start
+    info "Starting ${NODE_NAME} in the foreground (TCP ${PLUTO_PORT}, HTTP ${PLUTO_HTTP_PORT}) ..."
+    exec env "${REL_ENV[@]}" "${REL_DIR}/bin/pluto" foreground
+}
+
+cmd_console() {
+    prepare_start
+    info "Starting ${NODE_NAME} with an interactive Erlang shell ..."
+    exec env "${REL_ENV[@]}" "${REL_DIR}/bin/pluto" console
 }
 
 cmd_start_daemon() {
     show_disclaimer
     warn_if_exposed
-
-    # Fast path: if a Pluto daemon is already up and responding, just say so
-    # and exit cleanly. Avoids redundant build + kill cycles when the user
-    # runs --daemon defensively.
     if pluto_ping 1; then
-        local existing_pid
-        existing_pid=$(lsof -ti :${PLUTO_PORT} 2>/dev/null | head -1)
-        existing_pid="${existing_pid:-?}"
-        ok "Pluto daemon is already running (pid ${existing_pid}). No action taken."
+        local pid
+        pid=$(server_pid)
+        ok "Pluto is already running on ${PLUTO_HOST}:${PLUTO_PORT}${pid:+ (pid ${pid})}. No action taken."
         return 0
     fi
-
-    do_build
-    if ! check_node_conflict; then
-        err "Cannot start — another Pluto node is already running."
-        exit 1
-    fi
-    regenerate_vm_args
-    setup_epmd_binding
-    info "Starting Pluto server (daemon) ..."
-
-    # Detach the daemon launcher from the controlling terminal so this
-    # script never blocks on inherited file descriptors. Some Erlang
-    # release start scripts keep stdout/stderr held open even after the
-    # BEAM has forked, which makes a plain foreground call hang for
-    # minutes (see commit history for the reproduction).
-    #
-    # nohup + I/O redirection + & + disown is the portable "fire and
-    # forget" idiom on macOS and Linux. The Erlang release writes its
-    # own logs under ${REL_DIR}/log/, so silencing stdout/stderr here
-    # loses nothing.
-    PLUTO_CONFIG="${CONFIG_FILE}" PLUTO_SRC_PY="${SCRIPT_DIR}/src_py" nohup "${REL_DIR}/bin/pluto" daemon \
-        </dev/null >/dev/null 2>&1 &
+    prepare_start
+    info "Starting ${NODE_NAME} as a daemon (TCP ${PLUTO_PORT}, HTTP ${PLUTO_HTTP_PORT}) ..."
+    # Detached so this script never blocks on descriptors the release
+    # start script keeps open; its own output goes to launcher.log.
+    nohup env "${REL_ENV[@]}" "${REL_DIR}/bin/pluto" daemon \
+        </dev/null >"${LOG_DIR}/launcher.log" 2>&1 &
     disown $! 2>/dev/null || true
 
-    # Wait for the server to come up.
-    local attempts=0
-    while (( attempts < 10 )); do
+    local timeout="${PLUTO_START_TIMEOUT:-30}" waited=0
+    require_uint PLUTO_START_TIMEOUT "${timeout}" 1
+    while (( waited < timeout )); do
         sleep 1
+        waited=$((waited + 1))
         if pluto_ping 1; then
-            local os_pid
-            os_pid=$(lsof -ti :${PLUTO_PORT} 2>/dev/null | head -1)
-            os_pid="${os_pid:-unknown}"
-            echo "${os_pid}" > "${PID_FILE}"
-            ok "Pluto daemon started successfully (pid ${os_pid})."
+            local pid
+            pid=$(server_pid)
+            if [[ -n "${pid}" ]]; then
+                echo "${pid}" > "${PID_FILE}"
+            else
+                rm -f "${PID_FILE}"
+                warn "Server answers, but its BEAM pid could not be identified."
+            fi
+            ok "Pluto started${pid:+ (pid ${pid})}. Logs: ${LOG_DIR}"
             return 0
         fi
-        (( attempts++ ))
     done
-
-    err "Daemon failed to start (no response after 10s)."
-    err "Check logs in ${REL_DIR}/log/ for details."
+    err "Pluto did not answer on ${PLUTO_HOST}:${PLUTO_PORT} within ${timeout}s (PLUTO_START_TIMEOUT)."
+    print_log_tail
     return 1
 }
 
 cmd_kill() {
-    info "Stopping Pluto daemon ..."
-
-    local stopped=false
-
-    # If EPMD has a stale entry (registered, no live process), skip graceful
-    # stop entirely — it would RPC a dead port and hang the script.
-    if epmd_pluto_is_stale; then
-        warn "EPMD shows a stale 'pluto' registration with no live node."
-        clear_stale_epmd
-        rm -f "${PID_FILE}"
-        ok "Stale registration cleared. No running server to stop."
-        return 0
-    fi
-
-    # 1. Try the release stop command (graceful shutdown), with a hard timeout
-    #    so we never block on Erlang distribution to an unresponsive node.
-    if [[ -x "${REL_DIR}/bin/pluto" ]]; then
-        if run_with_timeout 5 "${REL_DIR}/bin/pluto" stop &>/dev/null; then
-            ok "Stopped via release command."
+    info "Stopping ${NODE_NAME} (TCP ${PLUTO_PORT}) ..."
+    local stopped=false pid cands=""
+    # 1. Graceful stop through the release (needs this instance's cookie).
+    if [[ -x "${REL_DIR}/bin/pluto" && -f "${VM_ARGS}" ]] && pluto_ping 1; then
+        if run_with_timeout 20 rel stop >/dev/null 2>&1; then
             stopped=true
+            ok "Stopped via the release stop command."
         fi
     fi
-
-    # 2. Fallback: kill by PID file
-    if [[ -f "${PID_FILE}" ]]; then
-        local pid
-        pid=$(<"${PID_FILE}")
-        if kill -0 "${pid}" 2>/dev/null; then
-            kill "${pid}" 2>/dev/null
-            sleep 1
-            if kill -0 "${pid}" 2>/dev/null; then
-                kill -9 "${pid}" 2>/dev/null
+    # 2. Otherwise signal the BEAM: the recorded pid and the TCP listener,
+    #    each only after checking it really is this instance's node.
+    if ! ${stopped}; then
+        [[ -f "${PID_FILE}" ]] && cands=$(cat "${PID_FILE}" 2>/dev/null || true)
+        cands="${cands} $(listen_pids "${PLUTO_PORT}")"
+        for pid in $(printf '%s\n' ${cands} | sort -u); do
+            kill -0 "${pid}" 2>/dev/null || continue
+            if is_our_beam "${pid}"; then
+                info "Sending SIGTERM to ${NODE_NAME} (pid ${pid}) ..."
+                stop_pid "${pid}"
+                stopped=true
+            else
+                warn "Leaving pid ${pid} alone: not ${NODE_NAME} ($(pid_cmd "${pid}" | cut -c1-80))."
             fi
-            ok "Killed process ${pid}."
-            stopped=true
-        fi
-        rm -f "${PID_FILE}"
+        done
     fi
+    rm -f "${PID_FILE}"
+    if ${stopped}; then ok "Pluto server stopped."; else ok "No running ${NODE_NAME} found."; fi
+}
 
-    # 3. Fallback: kill processes holding the Pluto TCP port or matching beam.*pluto
-    if ! $stopped; then
-        local pids
-        pids=$(find_pluto_pids)
-        if [[ -n "${pids}" ]]; then
-            info "Killing Pluto processes: ${pids}"
-            echo "${pids}" | xargs kill 2>/dev/null || true
-            sleep 1
-            # Force-kill stragglers
-            pids=$(find_pluto_pids)
-            if [[ -n "${pids}" ]]; then
-                echo "${pids}" | xargs kill -9 2>/dev/null || true
-                sleep 0.5
-            fi
-            stopped=true
-        fi
-    fi
+print_logo() {
+    local colour="$1" label="$2"
+    echo ""
+    echo "${colour}"
+    cat <<LOGO
+    +------------------------------------------------+
+    |        *  .           .    *                   |
+    |     .    ___         .        .                |
+    |        /   \\    *        .                     |
+    |       /_____\\        .    PLUTO SERVER         |
+    |      |=  =  =|  .        Agent Coordination    |
+    |      |  ---  |    *                   .        |
+    |     /|  | |  |\\       .     *                  |
+    |    / |  |_|  | \\  .       .                    |
+    |   |  |_______|  |             .  *             |
+    |       /   \\                                    |
+    |      / ~~~ \\   .        .     *                |
+    |                                                |
+    |            STATUS:  ${label}                    |
+    +------------------------------------------------+
+LOGO
+    echo "${NC}"
+}
 
-    # 4. Clean up stale epmd registration
-    if command -v epmd &>/dev/null && epmd -names 2>/dev/null | grep -q '^name pluto '; then
-        clear_stale_epmd
-        ok "epmd cleared."
-    fi
-
-    if $stopped; then
-        ok "Pluto server stopped."
-    else
-        ok "No running Pluto server found."
-    fi
+print_instance() {
+    echo "  ${GREEN}> Instance${NC}"
+    echo "    Node:             ${NODE_NAME}"
+    echo "    Ports:            TCP ${PLUTO_PORT}, HTTP ${PLUTO_HTTP_PORT}"
+    echo "    Home:             ${INSTANCE_DIR}"
+    echo "    State:            ${PLUTO_STATE_DIR}/state, ${PLUTO_STATE_DIR}/events"
+    echo "    Release:          ${REL_DIR}"
+    echo "    PID file:         ${PID_FILE}"
+    echo ""
 }
 
 cmd_status() {
     if ! pluto_ping; then
-        echo ""
-        echo -e "${RED}"
-        cat <<'LOGO'
-    ╔════════════════════════════════════════════════╗
-    ║                                                ║
-    ║        *  .  ✦        .    *                   ║
-    ║     .    ___         .        .  ✦             ║
-    ║   ✦    /   \    *        .                     ║
-    ║       /_____\        .    PLUTO SERVER          ║
-    ║      |=  =  =|  .     ✦  Agent Coordination    ║
-    ║      |  ---  |    *                   .         ║
-    ║     /|  | |  |\       .     *                   ║
-    ║    / |  |_|  | \  .       .                     ║
-    ║   |  |_______|  |    ✦        .  *              ║
-    ║   | /    A    \ |  .                            ║
-    ║   |/   / \   \|      .    *                    ║
-    ║       /   \          ✦                          ║
-    ║      / ~~~ \   .        .     *                 ║
-    ║     /~~~~~~~\     *         .                   ║
-    ║    ~~~~~~~~~~~        .  ✦                      ║
-    ║                                                ║
-    ║            STATUS:  ● OFFLINE                  ║
-    ╚════════════════════════════════════════════════╝
-LOGO
-        echo -e "${NC}"
+        print_logo "${RED}" "OFFLINE"
+        print_instance
+        if [[ -d "${REL_DIR}" ]] && ! release_intact "${REL_DIR}"; then
+            warn "The release at ${REL_DIR} is incomplete; the next start rebuilds it."
+        fi
         warn "Pluto server is not running."
-        echo ""
         return 1
     fi
-
-    # Query detailed server info from the running Erlang server.
-    # Host/port come from config/pluto_config.json (PLUTO_HOST/PLUTO_PORT env
-    # overrides honoured); without these, server_info.py would default to
-    # localhost:9000 and every field would render as "?".
-    local info_json
+    local pid root info_json
+    pid=$(server_pid)
+    print_logo "${CYAN}" "ONLINE "
+    print_instance
     info_json=$(python3 "${INFO_TOOL}" --host "${PLUTO_HOST}" --port "${PLUTO_PORT}" --timeout 3 2>/dev/null || echo "{}")
-
-    # Parse fields from the JSON response using python3 for reliability
-    local version otp_release erts_version node_name hostname os_type
-    local tcp_port http_port uptime_ms schedulers
-    local process_count process_limit
-    local mem_total mem_ets
-    local connected_agents active_locks pending_waiters
-    local ip_list server_time
-
-    version=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('version','?'))" 2>/dev/null || echo "?")
-    otp_release=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('otp_release','?'))" 2>/dev/null || echo "?")
-    erts_version=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('erts_version','?'))" 2>/dev/null || echo "?")
-    node_name=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('node','?'))" 2>/dev/null || echo "?")
-    hostname=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('hostname','?'))" 2>/dev/null || echo "?")
-    os_type=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('os','?'))" 2>/dev/null || echo "?")
-    tcp_port=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('tcp_port','?'))" 2>/dev/null || echo "?")
-    http_port=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('http_port','?'))" 2>/dev/null || echo "?")
-    uptime_ms=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('uptime_ms',0))" 2>/dev/null || echo "0")
-    schedulers=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('schedulers','?'))" 2>/dev/null || echo "?")
-    process_count=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('process_count','?'))" 2>/dev/null || echo "?")
-    process_limit=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('process_limit','?'))" 2>/dev/null || echo "?")
-    mem_total=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); m=d.get('memory',{}); print(f\"{m.get('total',0)/(1024*1024):.1f}\")" 2>/dev/null || echo "?")
-    mem_ets=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); m=d.get('memory',{}); print(f\"{m.get('ets',0)/(1024*1024):.1f}\")" 2>/dev/null || echo "?")
-    connected_agents=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('live',{}).get('connected_agents','?'))" 2>/dev/null || echo "?")
-    active_locks=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('live',{}).get('active_locks','?'))" 2>/dev/null || echo "?")
-    pending_waiters=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('live',{}).get('pending_waiters','?'))" 2>/dev/null || echo "?")
-    ip_list=$(echo "${info_json}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(', '.join(d.get('ips',[])))" 2>/dev/null || echo "?")
-
-    # Format uptime as human-readable
-    local uptime_str
-    uptime_str=$(python3 -c "
-ms = int(${uptime_ms})
-s = ms // 1000
-d, s = divmod(s, 86400)
-h, s = divmod(s, 3600)
-m, s = divmod(s, 60)
-parts = []
-if d: parts.append(f'{d}d')
-if h: parts.append(f'{h}h')
-if m: parts.append(f'{m}m')
-parts.append(f'{s}s')
-print(' '.join(parts))
-" 2>/dev/null || echo "?")
-
-    local pid
-    pid=$(lsof -ti :${tcp_port} 2>/dev/null || echo "?")
-
-    echo ""
-    echo -e "${CYAN}"
-    cat <<'LOGO'
-    ╔════════════════════════════════════════════════╗
-    ║                                                ║
-    ║        *  .  ✦        .    *                   ║
-    ║     .    ___         .        .  ✦             ║
-    ║   ✦    /   \    *        .                     ║
-    ║       /_____\        .    PLUTO SERVER          ║
-    ║      |=  =  =|  .     ✦  Agent Coordination    ║
-    ║      |  ---  |    *                   .         ║
-    ║     /|  | |  |\       .     *                   ║
-    ║    / |  |_|  | \  .       .                     ║
-    ║   |  |_______|  |    ✦        .  *              ║
-    ║   | /    A    \ |  .                            ║
-    ║   |/   / \   \|      .    *                    ║
-    ║       /   \          ✦                          ║
-    ║      / ~~~ \   .        .     *                 ║
-    ║     /~~~~~~~\     *         .                   ║
-    ║    ~~~~~~~~~~~        .  ✦                      ║
-    ║                                                ║
-    ║            STATUS:  ● ONLINE                   ║
-    ╚════════════════════════════════════════════════╝
-LOGO
-    echo -e "${NC}"
-
-    echo -e "  ${GREEN}▸ Server${NC}"
-    echo -e "    Version:          ${CYAN}${version}${NC}"
-    echo -e "    Node:             ${node_name}"
-    echo -e "    Hostname:         ${hostname}"
-    echo -e "    PID:              ${pid}"
-    echo -e "    Uptime:           ${GREEN}${uptime_str}${NC}"
-    echo ""
-
-    echo -e "  ${GREEN}▸ Network${NC}"
-    echo -e "    TCP Port:         ${CYAN}${tcp_port}${NC}"
-    echo -e "    HTTP Port:        ${http_port}"
-    echo -e "    IPs:              ${ip_list}"
-    echo ""
-
-    echo -e "  ${GREEN}▸ Runtime${NC}"
-    echo -e "    OTP Release:      ${CYAN}OTP ${otp_release}${NC}"
-    echo -e "    ERTS:             ${erts_version}"
-    echo -e "    OS:               ${os_type}"
-    echo -e "    Schedulers:       ${schedulers}"
-    echo -e "    Processes:        ${process_count} / ${process_limit}"
-    echo -e "    Memory (total):   ${mem_total} MB"
-    echo -e "    Memory (ETS):     ${mem_ets} MB"
-    echo ""
-
-    echo -e "  ${GREEN}▸ Live${NC}"
-    echo -e "    Connected Agents: ${CYAN}${connected_agents}${NC}"
-    echo -e "    Active Locks:     ${active_locks}"
-    echo -e "    Pending Waiters:  ${pending_waiters}"
-    echo ""
-}
-
-cmd_console() {
-    do_build
-    if ! check_node_conflict; then
-        err "Cannot start — another Pluto node is already running."
-        exit 1
+    PID="${pid:-?}" G="${GREEN}" C="${CYAN}" N="${NC}" python3 - "${info_json}" <<'PYEOF' || true
+import json, os, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    d = {}
+g, c, n = os.environ["G"], os.environ["C"], os.environ["N"]
+live, mem = d.get("live") or {}, d.get("memory") or {}
+s = int(d.get("uptime_ms") or 0) // 1000
+dd, s = divmod(s, 86400); h, s = divmod(s, 3600); m, s = divmod(s, 60)
+up = " ".join(f"{v}{u}" for v, u in ((dd, "d"), (h, "h"), (m, "m")) if v) + f" {s}s"
+mb = lambda k: f"{(mem.get(k) or 0) / 1048576:.1f} MB"
+rows = [
+    ("Server", [("Version", f"{c}{d.get('version', '?')}{n}"), ("Node", d.get("node", "?")),
+                ("Hostname", d.get("hostname", "?")), ("PID", os.environ["PID"]),
+                ("Uptime", f"{g}{up.strip()}{n}")]),
+    ("Network", [("TCP Port", d.get("tcp_port", "?")), ("HTTP Port", d.get("http_port", "?")),
+                 ("IPs", ", ".join(d.get("ips") or []) or "?")]),
+    ("Runtime", [("OTP Release", f"OTP {d.get('otp_release', '?')}"), ("ERTS", d.get("erts_version", "?")),
+                 ("OS", d.get("os", "?")), ("Schedulers", d.get("schedulers", "?")),
+                 ("Processes", f"{d.get('process_count', '?')} / {d.get('process_limit', '?')}"),
+                 ("Memory (total)", mb("total")), ("Memory (ETS)", mb("ets"))]),
+    ("Live", [("Connected Agents", f"{c}{live.get('connected_agents', '?')}{n}"),
+              ("Active Locks", live.get("active_locks", "?")),
+              ("Pending Waiters", live.get("pending_waiters", "?"))]),
+]
+for title, items in rows:
+    print(f"  {g}> {title}{n}")
+    for k, v in items:
+        print(f"    {k + ':':<18}{v}")
+    print()
+PYEOF
+    # The running release must still be on disk: stop/remote_console and
+    # the Python helpers under lib/*/priv need it.
+    root=""
+    [[ -n "${pid}" ]] && root=$(release_root_of "${pid}")
+    root="${root:-${REL_DIR}}"
+    if release_intact "${root}"; then
+        echo "    Release files:    intact (${root})"
+    else
+        warn "The running release at ${root} is incomplete (bin/pluto or lib/ missing)."
+        warn "The node keeps running from memory, but --kill falls back to signals and"
+        warn "helpers under lib/ may fail. Restart it when no agents depend on it."
     fi
-    regenerate_vm_args
-    setup_epmd_binding
-    info "Starting Pluto interactive console ..."
-    exec "${REL_DIR}/bin/pluto" console
+    echo ""
 }
 
 cmd_stats() {
     if ! pluto_ping; then
-        err "Pluto server is not running."
-        echo ""
-        echo -e "  Start it with: ${CYAN}$(basename "$0") --daemon${NC}"
+        err "Pluto server is not running. Start it with: $(basename "$0") --daemon"
         return 1
     fi
-
-    # The stats op (no registration required) returns global counters,
-    # per-agent counters, and a live snapshot. Rendering is in the Python
-    # tool so PlutoServer.sh stays simple.
-    python3 "${STATS_TOOL}" \
-        --host "${PLUTO_HOST}" \
-        --port "${PLUTO_PORT}" \
-        --http-port "${PLUTO_HTTP_PORT}" \
-        --timeout 3 \
-        --render
+    python3 "${STATS_TOOL}" --host "${PLUTO_HOST}" --port "${PLUTO_PORT}" \
+        --http-port "${PLUTO_HTTP_PORT}" --timeout 3 --render
 }
 
-# ── Main ──────────────────────────────────────────────────────────────────────
+cmd_remote_console() {
+    pluto_ping 1 || die "Pluto is not running on ${PLUTO_HOST}:${PLUTO_PORT}."
+    [[ -x "${REL_DIR}/bin/pluto" && -f "${VM_ARGS}" ]] \
+        || die "No release or vm.args for ${NODE_NAME} under ${INSTANCE_DIR}; the node was started by an older launcher, so its cookie is unknown."
+    info "Attaching to ${NODE_NAME}; leave with Ctrl-G q (the node keeps running)."
+    exec env "${REL_ENV[@]}" "${REL_DIR}/bin/pluto" remote_console
+}
+
+cmd_build() {
+    if pluto_ping 1 && ! ${FORCE}; then
+        die "${NODE_NAME} is running; building now would replace its release files. Run --kill first (or --force)."
+    fi
+    do_build
+}
+
+cmd_clean() {
+    if pluto_ping 1 && ! ${FORCE}; then
+        die "${NODE_NAME} is running from ${REL_DIR}; refusing to delete it. Run --kill first (or --force)."
+    fi
+    info "Cleaning ${BUILD_DIR} ..."
+    clean_build
+    ok "Clean."
+}
 
 usage() {
     cat <<EOF
-${CYAN}PlutoServer.sh${NC} — Build and manage the Pluto coordination server.
+${CYAN}PlutoServer.sh${NC} ${PLUTO_VERSION} — build and manage the Pluto coordination server.
 
 Usage:
-  $(basename "$0") [OPTION]
+  $(basename "$0") [COMMAND] [--force]
 
-Options:
-  (none)        Build and start the server in the foreground.
-  --daemon      Build and start the server as a background daemon.
-  --kill        Stop a running Pluto daemon.
-  --status      Check whether the server is running.
-  --stats       Print runtime statistics (messages, locks, deadlocks, agents).
-  --build       Compile and assemble the release (no start).
-  --clean       Remove build artefacts.
-  --console     Start an interactive Erlang shell with Pluto loaded.
-  --version     Print the version and exit.
-  -h, --help    Show this help message.
+Commands:
+  (none)            Build if needed and start in the foreground.
+  --daemon          Build if needed and start in the background.
+  --kill            Stop this instance (graceful stop, then SIGTERM to its node).
+  --status          Show status, instance paths and release integrity.
+  --stats           Runtime statistics (messages, locks, deadlocks, agents).
+  --remote-console  Erlang shell attached to the running node.
+  --console         Start the server with an interactive Erlang shell.
+  --build           Compile and assemble the release (no start).
+  --clean           Remove build artefacts.
+  --version         Print the version.
+  -h, --help        This help.
 
-Build directory: ${BUILD_DIR}
-Source directory: ${SRC_DIR}
+  --force           Start: stop an unresponsive node of this instance or a
+                    stale epmd entry. Build/clean: allow while running.
+
+Starting never stops a running server: it refuses and tells you why.
+
+Environment:
+  PLUTO_HOME           ${PLUTO_HOME}
+  PLUTO_HOST / PLUTO_PORT / PLUTO_HTTP_PORT
+                       override config/pluto_config.json. A TCP port other
+                       than the config's runs a separate instance (own node
+                       name, build, pid file and state).
+  PLUTO_STATE_DIR      state root (default: the instance directory)
+  PLUTO_START_TIMEOUT  seconds --daemon waits for the server (default 30)
+
+This instance: ${NODE_NAME}, ${INSTANCE_DIR}
 EOF
 }
 
-case "${1:-}" in
-    --daemon)   cmd_start_daemon ;;
-    --kill)     cmd_kill ;;
-    --status)   cmd_status ;;
-    --stats)    cmd_stats ;;
-    --build)    cmd_build ;;
-    --clean)    cmd_clean ;;
-    --console)  cmd_console ;;
-    --version)  echo "Pluto ${PLUTO_VERSION}" ;;
-    -h|--help)  usage ;;
-    "")         cmd_start_foreground ;;
-    *)          err "Unknown option: $1"; usage; exit 1 ;;
+# ── Main ────────────────────────────────────────────────────────────────────
+
+cmd=""
+for arg in "$@"; do
+    case "${arg}" in
+        --force) FORCE=true ;;
+        --daemon|--kill|--status|--stats|--build|--clean|--console|--remote-console|--version|-h|--help)
+            [[ -z "${cmd}" ]] || { err "Only one command at a time (${cmd}, ${arg})."; exit 2; }
+            cmd="${arg}" ;;
+        *) err "Unknown option: ${arg}"; usage >&2; exit 2 ;;
+    esac
+done
+
+case "${cmd}" in
+    -h|--help)  usage; exit 0 ;;
+    --version)  echo "Pluto ${PLUTO_VERSION}"; exit 0 ;;
+esac
+
+pluto_require_cmds python3
+case "${cmd}" in
+    --daemon)         cmd_start_daemon ;;
+    --kill)           pluto_require_cmds lsof; cmd_kill ;;
+    --status)         cmd_status ;;
+    --stats)          cmd_stats ;;
+    --build)          cmd_build ;;
+    --clean)          cmd_clean ;;
+    --console)        cmd_console ;;
+    --remote-console) cmd_remote_console ;;
+    "")               cmd_start_foreground ;;
 esac

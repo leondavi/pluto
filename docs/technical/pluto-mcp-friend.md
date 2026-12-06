@@ -48,7 +48,7 @@ It runs as a long-lived stdio subprocess and exposes Pluto operations
   `"single"` attaches the head message plus an
   `_pluto_inbox_remaining` counter.
 - **Lock auto-renewal** — locks acquired with `auto_renew=true` get
-  background TTL/2 renewals (`LockManager`).
+  background TTL/3 renewals with retry until lease expiry (`LockManager`).
 - **Snapshots / restore** — `pluto_snapshot_self` / `--restore <.plut>`
   for crash-recovery.
 - **Prompt assembly** — exposes `pluto-role-*`, `pluto-protocol`,
@@ -377,15 +377,33 @@ the last acked seq.
 | Knob | Source | Default | Effect |
 |---|---|---|---|
 | `--agent-id` | CLI | required | Pluto identity to register |
-| `--host` / `--http-port` | CLI / `pluto_server.json` | `127.0.0.1` / `9201` | Pluto HTTP endpoint |
+| `--host` / `--http-port` | CLI / `config/pluto_config.json` | `127.0.0.1` / `9202` | Pluto HTTP endpoint |
 | `--ttl-ms` | CLI | `600_000` | Session TTL; renewed by inbox loop |
 | `--wait-timeout-s` | CLI | `60` | Per-slice block in watcher loop |
 | `--iterations` | CLI | `15` | Subagent respawn budget for `/pluto-watch` |
 | `--restore <path>` | CLI | unset | Apply a `.plut` after register |
 | `PLUTO_MCP_INHERITED` | env | unset | Inheritance probe verdict |
-| `PLUTO_MCP_NOTIFICATIONS` | env | unset | Enables notification seam (no-op today) |
+| `PLUTO_MCP_NOTIFICATIONS` | env | unset | Enables `resources/updated` + logging notifications (hosts do not show these to the model; MCP 2026-07-28 forbids unsolicited `notifications/message`) |
+| `PLUTO_MCP_CLIENT` | env (set by launcher) | `claude` | Host CLI; selects the blocking-call cap (claude/gemini 110 s, codex 55 s, copilot 25 s) |
+| `PLUTO_MCP_MAX_BLOCK_S` | env | unset | Overrides the blocking-call cap |
 | `PLUTO_MCP_PUSH` | env | unset (auto) | Claude Code inbox-socket wakeups: auto-on when `CLAUDE_CODE_MESSAGING_SOCKET` is present; truthy forces on, falsy disables (§2.6) |
 | `delivery_mode` | `pluto_set_delivery_mode` runtime call | `"batch"` | `"batch"` drains the whole buffer per `pluto_recv` / piggyback; `"single"` surfaces one message per call (head + `_pluto_inbox_remaining`), making `pluto_pop` the canonical consumer |
+
+---
+
+### Session lifecycle (v0.6.1)
+
+- Registration that fails at startup is retried by the inbox loop
+  (`InboxManager.set_session_recovery` → `PlutoMCPServer._recover_session`).
+- `peek`/`ack`/`heartbeat` raise `SessionLostError` on
+  `session_not_found`/`unauthorized` (they used to return empty results,
+  so an expired session looked like a quiet inbox). The loop then
+  re-registers under the same id, reports every auto-renewed lock as
+  lost, queues a one-time `_pluto_session` notice, and on a new server
+  epoch resets the ack cursor while keeping already-buffered messages
+  out of cursor arithmetic.
+- SIGTERM/SIGHUP unregister on a fresh connection and exit; a graceful
+  unwind is impossible while the stdio reader thread blocks on stdin.
 
 ---
 
@@ -394,7 +412,7 @@ the last acked seq.
 | Path | Role |
 |---|---|
 | `src_py/agent_mcp_friend/pluto_mcp_friend.py` | CLI entry point |
-| `src_py/agent_mcp_friend/server.py` | `PlutoMCPServer`, lifecycle, notification seam |
+| `src_py/agent_mcp_friend/server.py` | `PlutoMCPServer`, lifecycle, session recovery, server instructions |
 | `src_py/agent_mcp_friend/tools.py` | All `pluto_*` MCP tools, inheritance probe |
 | `src_py/agent_mcp_friend/inbox.py` | `InboxManager`, durable watcher, dedupe |
 | `src_py/agent_mcp_friend/lock_manager.py` | Lock auto-renewal |
@@ -411,7 +429,8 @@ the last acked seq.
 | 1 | Server-owned durable watcher, dedupe, adaptive iterations, error backoff, heartbeat, inheritance probe | — | shipped v0.2.9 |
 | 2 | `notifications/resources/updated` + structured `notifications/message` for inboxMessage + watcherError; drain-latency telemetry; payload conventions (drop `from_role`, `spec_contract` once, `conv_seq` per-message); end-of-turn-only watcher respawn | `PLUTO_MCP_NOTIFICATIONS` | shipped |
 | 3 | Push wakeups via the Claude Code session inbox socket (§2.6) — zero-model-turn wake replacing watcher polling on Claude hosts | `PLUTO_MCP_PUSH` | shipped v0.4.0 |
-| 4 | Retire watcher choreography on push-capable hosts: longer `wait_timeout_s`, deprecate `pluto_heartbeat`, demote watcher prose in the connection block | — | not started |
+| 4 | Retire watcher choreography on push-capable hosts. v0.6.1: the role prompt skips watchers when `pluto_session.push.available` is true | — | partial (v0.6.1) |
+| 5 | Claude Code channels (`notifications/claude/channel`) as a documented push path. Research preview, needs `--dangerously-load-development-channels`; socket push stays the default | — | not started |
 
 The phase ordering is deliberate: correctness path first, optimization
 on top. Notifications are not a replacement for the long-poll loop;

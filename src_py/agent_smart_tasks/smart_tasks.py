@@ -122,7 +122,7 @@ def main(argv=None) -> int:
                         format="[smarttasks] %(levelname)s %(message)s")
     cfg = load_pluto_config().get("pluto_server", {})
     host = a.host or cfg.get("host_ip", "127.0.0.1")
-    port = a.http_port or cfg.get("host_http_port", 9201)
+    port = a.http_port or cfg.get("host_http_port", 9202)
     user_op = (a.manage or a.history or a.stats or a.export or a.import_ or a.prune
                or a.url or a.url_revoke)
     if not user_op:

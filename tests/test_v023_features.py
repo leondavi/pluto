@@ -65,6 +65,9 @@ def test(name):
     return decorator
 
 
+test.__test__ = False  # a decorator, not a pytest test
+
+
 def http_post(path, body):
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
@@ -194,7 +197,7 @@ def rand_id():
 
 
 print(f"\n{'='*60}")
-print(f"  Pluto v0.2.3 Feature Integration Tests")
+print("  Pluto v0.2.3 Feature Integration Tests")
 print(f"  Server: {HOST}:{TCP_PORT} (TCP) / {HOST}:{HTTP_PORT} (HTTP)")
 print(f"{'='*60}\n")
 
@@ -829,11 +832,18 @@ def _():
 
 # ═══════════════════════════════════════════════════════════════════
 
+def test_all_checks_pass():
+    """pytest entry point: the checks above ran at import, against the
+    private server conftest.py started."""
+    assert failed == 0, errors
+    assert passed > 0
+
+
 if __name__ == "__main__":
     print(f"\n{'='*60}")
     print(f"  Results: {passed} passed, {failed} failed")
     if errors:
-        print(f"\n  Failures:")
+        print("\n  Failures:")
         for name, err in errors:
             print(f"    ✗ {name}: {err}")
     print(f"{'='*60}\n")

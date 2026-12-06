@@ -6,7 +6,7 @@ and autonomously writes + executes a Python script using PlutoClient to
 coordinate with other agents through the real Pluto server.
 
 Usage:
-    wrapper = AgentWrapper(host="127.0.0.1", port=9000)
+    wrapper = AgentWrapper(host="127.0.0.1", port=9200)
     results = wrapper.run_copilot_agents(
         agents=[
             {"agent_id": "editor-1", "task": "Acquire lock, write file, signal editor-2."},
@@ -18,7 +18,6 @@ Usage:
 """
 
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -93,9 +92,14 @@ client.disconnect()
 class AgentWrapper:
     """Launch real Copilot CLI agents that coordinate through Pluto."""
 
-    def __init__(self, host="127.0.0.1", port=9000):
+    def __init__(self, host="127.0.0.1", port=None):
+        """*port* is the Pluto TCP port (default: from config, else 9200)."""
+        import sys
+        if _SRC_PY not in sys.path:
+            sys.path.insert(0, _SRC_PY)
+        from pluto_client_def import resolve_endpoint
         self.host = host
-        self.port = port
+        self.port = port or resolve_endpoint(host=host)[1]
 
     # ── Public API ────────────────────────────────────────────────────────
 

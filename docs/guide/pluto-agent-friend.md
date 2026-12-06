@@ -50,7 +50,7 @@ No Pluto protocol code is required in your agent.
 | `--framework <name>` | auto-detect | Agent framework: `claude`, `copilot`, `aider`, `cursor` |
 | `--mode <mode>` | `auto` | Injection mode — see [Injection Modes](#injection-modes) |
 | `--host <ip>` | from config | Pluto server host |
-| `--http-port <port>` | from config | Pluto HTTP port (default: 9001) |
+| `--http-port <port>` | from config | Pluto HTTP port (default: 9202) |
 | `--ready-pattern <regex>` | framework default | Regex matching the agent's "ready for input" prompt |
 | `--silence-timeout <sec>` | `3.0` | Seconds of output silence treated as agent idle |
 | `--poll-timeout <sec>` | `15` | Pluto long-poll timeout in seconds |
@@ -121,7 +121,7 @@ PlutoAgentFriend reads `config/pluto_config.json` for defaults:
 ```json
 {
   "host": "127.0.0.1",
-  "http_port": 9001
+  "http_port": 9202
 }
 ```
 
@@ -139,7 +139,7 @@ Create or edit this file to avoid repeating `--host` / `--http-port` on every la
 ./PlutoAgentFriend.sh --agent-id coder-2 --framework copilot --verbose
 
 # Custom Python agent on a remote server
-./PlutoAgentFriend.sh --agent-id worker-3 --host 10.0.1.5 --http-port 9001 \
+./PlutoAgentFriend.sh --agent-id worker-3 --host 10.0.1.5 --http-port 9202 \
   -- python3 my_agent.py
 
 # Inject a custom skill guide on startup, manual injection mode
@@ -218,7 +218,7 @@ shutdown, ask Pluto for a `.plut` snapshot file via the wire op
 ./PlutoAgentFriend.sh --agent-id <id> --resume --role <same-role>
 ```
 
-`--resume` resolves `/tmp/pluto/snapshots/<agent_id>.plut` for you;
+`--resume` resolves `~/.pluto/snapshots/<agent_id>.plut` for you;
 warns and starts fresh if the file is missing. **Re-pass `--role`** —
 snapshots restore Pluto identity, locks, and attributes but not the
 in-session role file the wrapper injects on startup.
@@ -242,7 +242,7 @@ died but the wrapper is still alive).
 |------|---------|-------|
 | `--no-auto-snapshot` | off | disable the periodic snapshot loop |
 | `--auto-snapshot-interval <s>` | 7200 | minimum 60 s |
-| `--snapshot-dir <dir>` | `/tmp/pluto/snapshots` | shared with `--resume` |
+| `--snapshot-dir <dir>` | `~/.pluto/snapshots` | shared with `--resume` |
 | `--clean-snapshots` | — | one-shot; deletes `.plut` + `-recovery.md` in `--snapshot-dir`. Combine with `--agent-id` to scope to one agent |
 
 ### Saving a snapshot mid-session
@@ -252,14 +252,14 @@ From inside the agent (TCP or HTTP), call `snapshot_self`:
 ```bash
 # TCP via PlutoClient.sh
 ./PlutoClient.sh raw '{"op":"snapshot_self"}' > snapshot.json
-jq '.plut'   < snapshot.json > /tmp/pluto/snapshots/coder-1.plut
-jq -r '.prompt' < snapshot.json > /tmp/pluto/snapshots/coder-1-recovery.md
+jq '.plut'   < snapshot.json > ~/.pluto/snapshots/coder-1.plut
+jq -r '.prompt' < snapshot.json > ~/.pluto/snapshots/coder-1-recovery.md
 ```
 
 Or from Python (works for both TCP `PlutoClient` and HTTP `PlutoHttpClient`):
 
 ```python
-client.save_snapshot_files("/tmp/pluto/snapshots")
+client.save_snapshot_files("~/.pluto/snapshots")
 # → writes <agent_id>.plut + <agent_id>-recovery.md
 ```
 
@@ -270,7 +270,7 @@ Pass the `.plut` to PlutoAgentFriend on the next invocation. The
 `--agent-id`:
 
 ```bash
-./PlutoAgentFriend.sh --restore /tmp/pluto/snapshots/coder-1.plut
+./PlutoAgentFriend.sh --restore ~/.pluto/snapshots/coder-1.plut
 ```
 
 If you also pass `--agent-id` it must match the snapshot's value — a

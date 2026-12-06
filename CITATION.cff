@@ -5,8 +5,8 @@ authors:
     given-names: "David"
     orcid: "https://orcid.org/0000-0001-8036-9964"
 title: "Pluto"
-version: "0.6.0"
-date-released: 2026-11-29
+version: "0.6.1"
+date-released: 2026-12-06
 url: "https://github.com/leondavi/pluto"
 repository-code: "https://github.com/leondavi/pluto"
 license: "MIT"

@@ -35,9 +35,9 @@ All components read server address/port from `config/pluto_config.json`
 show up as native tools (`pluto_send`, `pluto_lock_acquire`,
 `pluto_task_update`, …) — no curl, no session token paste, no JSON-in-shell
 escaping. The adapter auto-renews locks, surfaces inbox messages on tool
-results, and applies your role automatically on the first turn via Claude's
-`--append-system-prompt`. Only Claude Code is supported; for other agents see
-PlutoAgentFriend below.
+results, and applies your role automatically on the first turn. Works with
+Claude Code, GitHub Copilot CLI and Gemini CLI (`--client`); for agents
+without MCP see PlutoAgentFriend below.
 
 **Use PlutoAgentFriend.sh** when you want to wrap any other TUI agent
 unchanged (Cursor, GitHub Copilot CLI, Aider, or a custom CLI) via a PTY

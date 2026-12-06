@@ -1,8 +1,11 @@
 """Lock auto-renewal manager for PlutoMCPFriend.
 
 When an agent calls ``pluto_lock_acquire``, we register the granted lock
-with this manager. A background task renews the lock at TTL/2 until the
-agent releases it or the MCP server shuts down. This removes the
+with this manager. A background task renews the lock at TTL/3 until the
+agent releases it or the MCP server shuts down. A failed renew is
+retried with backoff until the lease would really have expired; only a
+definitive answer from the server (lock unknown / denied) or running out
+of lease time records the lock as lost. This removes the
 "remember to renew" burden from the agent — long edits no longer need
 manual renewal logic.
 """
@@ -25,12 +28,17 @@ class _Tracked:
     resource: str
     ttl_ms: int
     task: asyncio.Task
+    fencing_token: Optional[int] = None
 
 
 class LockManager:
-    """Tracks held locks and renews each at TTL/2 until released."""
+    """Tracks held locks and renews each at TTL/3 until released."""
 
     MIN_RENEW_INTERVAL_S = 1.0
+    # Stop retrying this long before the lease would expire: a renew
+    # that lands after expiry is refused anyway.
+    EXPIRY_MARGIN_S = 1.0
+    RETRY_BACKOFF_S = (0.5, 1.0, 2.0, 4.0)
 
     def __init__(self, client: PlutoHttpClient):
         self._client = client
@@ -44,8 +52,9 @@ class LockManager:
         self._lost_total: int = 0
         self._last_lost: Optional[dict] = None
 
-    async def register(self, lock_ref: str, resource: str, ttl_ms: int) -> None:
-        """Begin auto-renewing *lock_ref* every TTL/2 until release."""
+    async def register(self, lock_ref: str, resource: str, ttl_ms: int,
+                       fencing_token: Optional[int] = None) -> None:
+        """Begin auto-renewing *lock_ref* every TTL/3 until release."""
         async with self._lock:
             existing = self._tracked.pop(lock_ref, None)
         if existing is not None:
@@ -56,7 +65,8 @@ class LockManager:
             name=f"pluto-renew-{lock_ref}",
         )
         async with self._lock:
-            self._tracked[lock_ref] = _Tracked(resource, ttl_ms, task)
+            self._tracked[lock_ref] = _Tracked(resource, ttl_ms, task,
+                                               fencing_token)
 
     @staticmethod
     async def _reap(task: asyncio.Task) -> None:
@@ -93,7 +103,8 @@ class LockManager:
     def held_locks(self) -> list[dict]:
         """Snapshot of currently auto-renewed locks (for the locks resource)."""
         return [
-            {"lock_ref": ref, "resource": t.resource, "ttl_ms": t.ttl_ms}
+            {"lock_ref": ref, "resource": t.resource, "ttl_ms": t.ttl_ms,
+             "fencing_token": t.fencing_token}
             for ref, t in self._tracked.items()
         ]
 
@@ -107,53 +118,90 @@ class LockManager:
         """Cumulative lost-lock telemetry for pluto_health."""
         return {"lost_total": self._lost_total, "last_lost": self._last_lost}
 
-    def _record_lost(self, lock_ref: str, resource: str, reason: str) -> None:
+    async def mark_all_lost(self, reason: str) -> list[dict]:
+        """Stop renewing every tracked lock and record each as lost."""
+        return await self.mark_lost_except(set(), reason)
+
+    async def mark_lost_except(self, keep: set, reason: str) -> list[dict]:
+        """Record every tracked lock not in *keep* as lost.
+
+        Used when the Pluto session was re-registered: locks the server
+        freed with the old session must not be written to; locks it
+        reports as reclaimed (*keep*) stay tracked and renewed.
+        """
+        async with self._lock:
+            tracked = {r: t for r, t in self._tracked.items() if r not in keep}
+            for r in tracked:
+                del self._tracked[r]
+        for ref, t in tracked.items():
+            t.task.cancel()
+            await self._reap(t.task)
+            self._record_lost(ref, t.resource, reason, t.fencing_token)
+        return [{"lock_ref": r, "resource": t.resource}
+                for r, t in tracked.items()]
+
+    def _record_lost(self, lock_ref: str, resource: str, reason: str,
+                     fencing_token: Optional[int] = None) -> None:
         event = {
             "lock_ref": lock_ref,
             "resource": resource,
             "reason": reason,
             "ts": time.time(),
         }
+        if fencing_token is not None:
+            event["fencing_token"] = fencing_token
         self._lost_events.append(event)
         self._lost_total += 1
         self._last_lost = event
 
     async def _renew_loop(self, lock_ref: str, ttl_ms: int) -> None:
-        interval = max(self.MIN_RENEW_INTERVAL_S, ttl_ms / 2000.0)
-        try:
+        ttl_s = ttl_ms / 1000.0
+        interval = max(self.MIN_RENEW_INTERVAL_S, ttl_s / 3.0)
+        last_ok = time.monotonic()
+        while True:
+            await asyncio.sleep(interval)
+            attempt = 0
             while True:
-                await asyncio.sleep(interval)
                 try:
                     resp = await asyncio.to_thread(
                         self._client.renew, lock_ref, ttl_ms
                     )
                 except Exception as exc:
-                    logger.warning(
-                        "Auto-renew of %s failed: %s — stopping",
-                        lock_ref, exc,
-                    )
-                    # Fire-and-forget cleanup; can't await self.unregister here
-                    # because that would re-await this task.
-                    async with self._lock:
-                        tracked = self._tracked.pop(lock_ref, None)
-                    self._record_lost(
-                        lock_ref,
-                        tracked.resource if tracked else "",
-                        f"renew_error: {exc}",
-                    )
-                    return
-                if resp.get("status") != "ok":
-                    logger.warning(
-                        "Auto-renew of %s returned %s — stopping",
-                        lock_ref, resp,
-                    )
-                    async with self._lock:
-                        tracked = self._tracked.pop(lock_ref, None)
-                    self._record_lost(
-                        lock_ref,
-                        tracked.resource if tracked else "",
-                        f"renew_denied: {resp.get('status')}",
-                    )
-                    return
-        except asyncio.CancelledError:
-            raise
+                    # Transport trouble (timeout, refused, reset): the
+                    # lease may well still be valid, so retry until it
+                    # would really have expired.
+                    deadline = last_ok + ttl_s - self.EXPIRY_MARGIN_S
+                    backoff = self.RETRY_BACKOFF_S[
+                        min(attempt, len(self.RETRY_BACKOFF_S) - 1)]
+                    if time.monotonic() + backoff >= deadline:
+                        logger.warning(
+                            "Auto-renew of %s failed until lease expiry: %s",
+                            lock_ref, exc,
+                        )
+                        await self._drop_lost(lock_ref, f"renew_error: {exc}")
+                        return
+                    attempt += 1
+                    logger.info("Auto-renew of %s failed (%s); retry %d",
+                                lock_ref, exc, attempt)
+                    await asyncio.sleep(backoff)
+                    continue
+                break
+            if resp.get("status") != "ok":
+                # The server answered: the lock is gone or not ours.
+                logger.warning("Auto-renew of %s returned %s — stopping",
+                               lock_ref, resp)
+                reason = resp.get("reason") or resp.get("status")
+                await self._drop_lost(lock_ref, f"renew_denied: {reason}")
+                return
+            last_ok = time.monotonic()
+
+    async def _drop_lost(self, lock_ref: str, reason: str) -> None:
+        # Can't await self.unregister here: it would await this task.
+        async with self._lock:
+            tracked = self._tracked.pop(lock_ref, None)
+        self._record_lost(
+            lock_ref,
+            tracked.resource if tracked else "",
+            reason,
+            tracked.fencing_token if tracked else None,
+        )

@@ -123,27 +123,27 @@ Common wrong patterns that all return `404 not_found`:
 
 ```bash
 # WRONG: Bearer auth header is ignored; path doesn't exist
-curl -H "Authorization: Bearer PLUTO-..." http://localhost:9001/agents/orch/inbox
-curl -H "Authorization: Bearer PLUTO-..." http://localhost:9001/agents/orch/messages
+curl -H "Authorization: Bearer PLUTO-..." http://localhost:9202/agents/orch/inbox
+curl -H "Authorization: Bearer PLUTO-..." http://localhost:9202/agents/orch/messages
 
 # WRONG: agent ID embedded in path
-curl -X POST http://localhost:9001/agents/orch/send -d '{...}'
-curl -X POST http://localhost:9001/send -d '{"to":"orch",...}'
+curl -X POST http://localhost:9202/agents/orch/send -d '{...}'
+curl -X POST http://localhost:9202/send -d '{"to":"orch",...}'
 
 # WRONG: token is missing from the body or query string
-curl -X POST http://localhost:9001/agents/send -d '{"to":"orch","payload":{...}}'
+curl -X POST http://localhost:9202/agents/send -d '{"to":"orch","payload":{...}}'
 ```
 
 Right pattern:
 
 ```bash
 # Send a direct message
-curl -s -X POST http://localhost:9001/agents/send \
+curl -s -X POST http://localhost:9202/agents/send \
   -H 'Content-Type: application/json' \
   -d '{"token":"PLUTO-...","to":"orch","payload":{"type":"task_result"}}'
 
 # Read your inbox (non-destructive)
-curl -s "http://localhost:9001/agents/peek?token=PLUTO-...&since_token=0"
+curl -s "http://localhost:9202/agents/peek?token=PLUTO-...&since_token=0"
 ```
 
 Under PlutoAgentFriend the wrapper handles peek/ack for you, so in
@@ -151,47 +151,47 @@ practice you mainly need `/agents/send` and `/agents/broadcast`.
 
 ### Option A - Use shell commands (recommended)
 
-The Pluto server exposes an HTTP API on `localhost:9001` (or whichever
+The Pluto server exposes an HTTP API on `localhost:9202` (or whichever
 port the wrapper injected at startup). Use `curl` to interact with it.
 Use your session token (provided in the startup prompt) for authenticated
 calls like sending messages:
 
 ```bash
 # Send a message to another agent (use YOUR token from the startup prompt)
-curl -s -X POST http://localhost:9001/agents/send \
+curl -s -X POST http://localhost:9202/agents/send \
   -H "Content-Type: application/json" \
   -d '{"token":"YOUR-TOKEN-HERE","to":"other-agent","payload":{"type":"done","file":"main.py"}}'
 
 # Broadcast to all agents
-curl -s -X POST http://localhost:9001/agents/broadcast \
+curl -s -X POST http://localhost:9202/agents/broadcast \
   -H "Content-Type: application/json" \
   -d '{"token":"YOUR-TOKEN-HERE","payload":{"text":"build complete"}}'
 
 # Acquire an exclusive lock on a resource
-curl -s -X POST http://localhost:9001/locks/acquire \
+curl -s -X POST http://localhost:9202/locks/acquire \
   -H "Content-Type: application/json" \
   -d '{"agent_id":"your-agent-id","resource":"file:/src/main.py","mode":"write","ttl_ms":30000}'
 
 # Release a lock
-curl -s -X POST http://localhost:9001/locks/release \
+curl -s -X POST http://localhost:9202/locks/release \
   -H "Content-Type: application/json" \
   -d '{"lock_ref":"LOCK-42","agent_id":"your-agent-id"}'
 
 # List connected agents
-curl -s http://localhost:9001/agents
+curl -s http://localhost:9202/agents
 
 # Find agents by role
-curl -s -X POST http://localhost:9001/agents/find \
+curl -s -X POST http://localhost:9202/agents/find \
   -H "Content-Type: application/json" \
   -d '{"filter":{"role":"reviewer"}}'
 
 # Update a task
-curl -s -X POST http://localhost:9001/agents/task_update \
+curl -s -X POST http://localhost:9202/agents/task_update \
   -H "Content-Type: application/json" \
   -d '{"token":"YOUR-TOKEN-HERE","task_id":"TASK-7","status":"completed","result":{"summary":"done"}}'
 
 # Check server health
-curl -s http://localhost:9001/health
+curl -s http://localhost:9202/health
 ```
 
 ### Sending Complex JSON Payloads - Use a Heredoc to a File
@@ -225,7 +225,7 @@ cat > /tmp/payload.json << 'EOF'
 }
 EOF
 
-curl -s -X POST http://localhost:9001/agents/send \
+curl -s -X POST http://localhost:9202/agents/send \
   -H "Content-Type: application/json" \
   -d @/tmp/payload.json
 ```
@@ -301,7 +301,7 @@ If you are about to modify a file that other agents might also touch,
   `lock_expiring_soon` event ~15 s before TTL elapses; renew on that
   signal:
   ```bash
-  curl -s -X POST http://localhost:9001/locks/renew \
+  curl -s -X POST http://localhost:9202/locks/renew \
     -d '{"lock_ref":"LOCK-42","ttl_ms":30000}'
   ```
 - **Handle `unavailable`**: if `try_acquire` returns `unavailable`, the
@@ -320,13 +320,13 @@ long the waiting queue is. Three read-only HTTP endpoints are available:
 
 ```bash
 # Full picture: current holders + last holder + queue
-curl -s "http://localhost:9001/locks/resource?resource=file:/src/main.py"
+curl -s "http://localhost:9202/locks/resource?resource=file:/src/main.py"
 
 # Just the most recent holder (even after they released / lock expired)
-curl -s "http://localhost:9001/locks/last_holder?resource=file:/src/main.py"
+curl -s "http://localhost:9202/locks/last_holder?resource=file:/src/main.py"
 
 # Just how many agents are waiting in the FIFO queue
-curl -s "http://localhost:9001/locks/queue?resource=file:/src/main.py"
+curl -s "http://localhost:9202/locks/queue?resource=file:/src/main.py"
 ```
 
 Example response from `/locks/resource`:
@@ -368,10 +368,10 @@ to inspect the inbox without disturbing it:
 
 ```bash
 # Peek (does not drain)
-curl -s "http://localhost:9001/agents/peek?token=<TOKEN>&since_token=0"
+curl -s "http://localhost:9202/agents/peek?token=<TOKEN>&since_token=0"
 
 # Ack everything up to seq 42
-curl -s -X POST http://localhost:9001/agents/ack \
+curl -s -X POST http://localhost:9202/agents/ack \
   -H 'Content-Type: application/json' \
   -d '{"token":"<TOKEN>","up_to_seq":42}'
 ```
@@ -386,13 +386,13 @@ curl -s -X POST http://localhost:9001/agents/ack \
 1. **Read the description and payload**: they tell you what to do.
 2. **Update status to `in_progress`**:
    ```bash
-   curl -s -X POST http://localhost:9001/agents/task_update \
+   curl -s -X POST http://localhost:9202/agents/task_update \
      -d '{"token":"YOUR-TOKEN-HERE","task_id":"TASK-7","status":"in_progress"}'
    ```
 3. **Do the work**: follow the task instructions.
 4. **Update status to `completed`** (or `failed`) with a result:
    ```bash
-   curl -s -X POST http://localhost:9001/agents/task_update \
+   curl -s -X POST http://localhost:9202/agents/task_update \
      -d '{"token":"YOUR-TOKEN-HERE","task_id":"TASK-7","status":"completed","result":{"summary":"Refactored auth module","files_changed":["src/auth.py"]}}'
    ```
 
@@ -526,21 +526,21 @@ When done, update with pluto_task_update("TASK-3","completed",{"result":...}).
 #    e. Optionally notify other agents
 
 # Example of what you might do:
-curl -s -X POST http://localhost:9001/agents/task_update \
+curl -s -X POST http://localhost:9202/agents/task_update \
   -d '{"token":"YOUR-TOKEN-HERE","task_id":"TASK-3","status":"in_progress"}'
 
-curl -s -X POST http://localhost:9001/locks/acquire \
+curl -s -X POST http://localhost:9202/locks/acquire \
   -d '{"agent_id":"coder-1","resource":"file:/src/auth.py","mode":"write","ttl_ms":60000}'
 
 # ... edit the file ...
 
-curl -s -X POST http://localhost:9001/locks/release \
+curl -s -X POST http://localhost:9202/locks/release \
   -d '{"lock_ref":"LOCK-15"}'
 
-curl -s -X POST http://localhost:9001/agents/task_update \
+curl -s -X POST http://localhost:9202/agents/task_update \
   -d '{"token":"YOUR-TOKEN-HERE","task_id":"TASK-3","status":"completed","result":{"summary":"Added email and password validation","files_changed":["src/auth.py"]}}'
 
-curl -s -X POST http://localhost:9001/messages/send \
+curl -s -X POST http://localhost:9202/messages/send \
   -d '{"from":"coder-1","to":"orchestrator","payload":{"type":"task_done","task_id":"TASK-3"}}'
 ```
 
@@ -548,7 +548,7 @@ curl -s -X POST http://localhost:9001/messages/send \
 
 - You are running inside PlutoAgentFriend; a transparent PTY wrapper.
 - Messages from other agents arrive as natural-language text in your stdin.
-- Use `curl` against `localhost:9001` to send messages, acquire locks,
+- Use `curl` against `localhost:9202` to send messages, acquire locks,
   and update tasks.
 - Always lock resources before editing shared files.
 - Always update task status when assigned work.

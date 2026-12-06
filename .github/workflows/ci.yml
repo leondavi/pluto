@@ -84,4 +84,7 @@ jobs:
 
       - name: Check syntax
         working-directory: src_py
-        run: python -m compileall -q pluto_client.py pluto_client_def.py pluto_jobs_def.py pluto_sdk agent_smart_tasks ../src_erl/priv
+        run: python -m compileall -q pluto_client.py pluto_client_def.py pluto_jobs_def.py pluto_sdk agent_smart_tasks agent_mcp_friend agent_friend utils ../src_erl/priv
+
+      - name: Check shell scripts
+        run: for f in *.sh src_sh/*.sh bin/pst; do bash -n "$f"; done

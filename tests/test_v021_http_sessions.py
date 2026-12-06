@@ -32,7 +32,7 @@ import urllib.error
 # Add src_py to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src_py"))
 
-from pluto_client import PlutoClient, PlutoHttpClient, PlutoError
+from pluto_client import PlutoHttpClient
 
 
 def _config_port(key: str, default: int) -> int:
@@ -70,6 +70,9 @@ def test(name):
             errors.append((name, str(e)))
             print(f"  ✗ {name}: {e}")
     return decorator
+
+
+test.__test__ = False  # a decorator, not a pytest test
 
 
 def http_post(path, body):
@@ -521,9 +524,16 @@ def _():
 
 # ═══════════════════════════════════════════════════════════════════
 
+def test_all_checks_pass():
+    """pytest entry point: the checks above ran at import, against the
+    private server conftest.py started."""
+    assert failed == 0, errors
+    assert passed > 0
+
+
 if __name__ == "__main__":
     print(f"\n{'='*60}")
-    print(f"  Pluto v0.2.1 HTTP Session Integration Tests")
+    print("  Pluto v0.2.1 HTTP Session Integration Tests")
     print(f"  Server: {HOST}:{TCP_PORT} (TCP) / {HOST}:{HTTP_PORT} (HTTP)")
     print(f"{'='*60}\n")
 
@@ -531,7 +541,7 @@ if __name__ == "__main__":
     print(f"\n{'='*60}")
     print(f"  Results: {passed} passed, {failed} failed")
     if errors:
-        print(f"\n  Failures:")
+        print("\n  Failures:")
         for name, err in errors:
             print(f"    ✗ {name}: {err}")
     print(f"{'='*60}\n")

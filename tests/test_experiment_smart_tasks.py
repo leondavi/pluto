@@ -1,6 +1,5 @@
 """Offline tests of the SmartTasks experiment harness (no LLM, no server)."""
 
-import copy
 import importlib
 import json
 import os

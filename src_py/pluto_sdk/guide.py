@@ -6,6 +6,7 @@ import os
 from pluto_client_def import (
     DEFAULT_GUIDE_OUTPUT_PATH,
     DEFAULT_HOST,
+    DEFAULT_HTTP_PORT,
     DEFAULT_PORT,
     GUIDE_TEMPLATE_RELATIVE,
 )
@@ -18,11 +19,13 @@ def generate_agent_guide(
     output_path: str = DEFAULT_GUIDE_OUTPUT_PATH,
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
+    http_port: int = DEFAULT_HTTP_PORT,
 ) -> str:
     """
     Render the agent guide template and write it to output_path.
 
-    Substitutes {{host}}, {{port}}, and {{generated_at}} in the template.
+    Substitutes {{host}}, {{port}} (TCP), {{http_port}} and
+    {{generated_at}} in the template.
     Creates intermediate directories as needed.
 
     Returns the rendered guide content (also printed to stdout so the
@@ -37,6 +40,7 @@ def generate_agent_guide(
     content = content.replace("{{generated_at}}", now)
     content = content.replace("{{host}}", host)
     content = content.replace("{{port}}", str(port))
+    content = content.replace("{{http_port}}", str(http_port))
 
     output_dir = os.path.dirname(output_path)
     if output_dir:

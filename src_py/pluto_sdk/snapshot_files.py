@@ -17,11 +17,13 @@ def write_snapshot_files(agent_id: str, snapshot: dict, output_dir: str) -> Tupl
         agent_id: Agent the snapshot belongs to; used for both file names.
         snapshot: ``{"plut": dict, "prompt": str}`` as returned by
             ``snapshot_self``.
-        output_dir: Destination directory, created if missing.
+        output_dir: Destination directory, created if missing. ``~`` is
+            expanded.
 
     Returns:
         ``(plut_path, md_path)``.
     """
+    output_dir = os.path.expanduser(output_dir)
     os.makedirs(output_dir, exist_ok=True)
     plut_path = os.path.join(output_dir, f"{agent_id}.plut")
     md_path = os.path.join(output_dir, f"{agent_id}-recovery.md")

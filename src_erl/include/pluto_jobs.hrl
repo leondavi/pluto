@@ -207,6 +207,8 @@
 %% after a third of it: a server that stops leaves it to expire.
 -define(JOB_LOCK_TTL_MS,   30000).
 -define(JOB_LOCK_RENEW_MS, 10000).
+-define(JOB_PRUNE_FIRST_MS, 60000).      %% automatic prune: first run
+-define(JOB_PRUNE_EVERY_MS, 3600000).    %% then hourly
 -define(JOB_AFTER_MAX,     200).    %% jobs one job may wait for
 
 %% ── Field lists ─────────────────────────────────────────────────────────────

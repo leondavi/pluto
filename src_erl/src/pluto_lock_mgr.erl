@@ -32,7 +32,9 @@
     last_holder/1,
     queue_length/1,
     get_fencing_seq/0,
-    set_fencing_seq/1
+    set_fencing_seq/1,
+    drop_agent/1,
+    drop_waiters/2
 ]).
 
 %% gen_server callbacks
@@ -40,9 +42,17 @@
          terminate/2]).
 
 %% Internal state: monotonic fencing counter and ref counters.
+%%
+%% Lock refs are "LOCK-<fencing token>", so they are unique exactly as
+%% long as fencing tokens are. Tokens survive a lock_mgr crash (seeded
+%% from ETS_LOCKS, which outlives this process) and a full restart: the
+%% manager reserves tokens in blocks and persists the block ceiling in
+%% <persistence_dir>/fencing.hwm *before* issuing any token of the block,
+%% so a restart always starts above every token ever handed out.
 -record(state, {
-    fencing_seq  = 0 :: non_neg_integer(),   %% monotonically increasing
-    lock_counter = 0 :: non_neg_integer(),    %% for generating LOCK-N refs
+    fencing_seq  = 0 :: non_neg_integer(),   %% last token issued
+    fencing_ceiling = 0 :: non_neg_integer(),%% persisted reservation
+    hwm_path     :: string() | undefined,
     wait_counter = 0 :: non_neg_integer(),    %% for generating WAIT-N refs
     %% Map Resource => #{agent_id, lock_ref, released_at, reason}
     %% tracking the most recent previous holder of each resource.
@@ -54,6 +64,11 @@
 -define(SWEEP_INTERVAL_MS, 5000).
 %% Send lock_expiring_soon warning this many ms before the lock expires.
 -define(WARN_BEFORE_EXPIRY_MS, 15000).
+%% Fencing tokens reserved (and persisted) per block.
+-define(FENCING_BLOCK, 1000).
+-define(HWM_FILE, "fencing.hwm").
+%% Upper bound on remembered last holders (one per resource).
+-define(MAX_LAST_HOLDERS, 10000).
 
 %%====================================================================
 %% API
@@ -152,6 +167,18 @@ get_fencing_seq() ->
 set_fencing_seq(Seq) ->
     gen_server:call(?MODULE, {set_fencing_seq, Seq}).
 
+%% @doc Forget every queued request and wait-graph edge of an agent
+%% (its grace period expired, so nobody is left to receive a grant).
+-spec drop_agent(binary()) -> ok.
+drop_agent(AgentId) ->
+    gen_server:cast(?MODULE, {drop_agent, AgentId}).
+
+%% @doc Forget the queued requests one session process made (the
+%% session ended; a grant pushed to it would be lost).
+-spec drop_waiters(binary(), pid()) -> ok.
+drop_waiters(AgentId, Pid) ->
+    gen_server:cast(?MODULE, {drop_waiters, AgentId, Pid}).
+
 %%====================================================================
 %% gen_server callbacks
 %%====================================================================
@@ -159,11 +186,35 @@ set_fencing_seq(Seq) ->
 init([]) ->
     %% Start the periodic expiry sweep timer
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep_expired),
-    ?LOG_INFO("pluto_lock_mgr started"),
-    {ok, #state{}}.
+    Dir = pluto_config:get(persistence_dir, ?DEFAULT_PERSISTENCE_DIR),
+    HwmPath = filename:join(Dir, ?HWM_FILE),
+    Seed = lists:max([read_hwm(HwmPath), max_ets_fencing(),
+                      persistent_term:get({pluto_persistence, fencing_seq}, 0)]),
+    State0 = #state{fencing_seq = Seed, fencing_ceiling = Seed,
+                    hwm_path = HwmPath, wait_counter = max_wait_counter()},
+    State = reserve_block(State0),
+    ?LOG_INFO("pluto_lock_mgr started (fencing_seq=~w)", [Seed]),
+    {ok, State}.
+
+%% ── invalid options: reply instead of crashing ─────────────────────
+%% A malformed ttl_ms / max_wait_ms used to crash this singleton (and a
+%% queued bad waiter re-crashed it on every release).
+handle_call({Op, _Resource, _Mode, _AgentId, Opts} = Req, From, State)
+  when Op =:= acquire; Op =:= try_acquire ->
+    case valid_opts(Opts) of
+        true  -> do_handle_call(Req, From, State);
+        false -> {reply, {error, bad_request}, State}
+    end;
+handle_call({renew, _LockRef, Opts} = Req, From, State) ->
+    case valid_opts(Opts) of
+        true  -> do_handle_call(Req, From, State);
+        false -> {reply, {error, bad_request}, State}
+    end;
+handle_call(Request, From, State) ->
+    do_handle_call(Request, From, State).
 
 %% ── acquire ─────────────────────────────────────────────────────────
-handle_call({acquire, Resource, Mode, AgentId, Opts}, _From, State) ->
+do_handle_call({acquire, Resource, Mode, AgentId, Opts}, _From, State) ->
     case check_conflict(Resource, Mode, AgentId) of
         no_conflict ->
             %% Grant the lock immediately
@@ -194,7 +245,7 @@ handle_call({acquire, Resource, Mode, AgentId, Opts}, _From, State) ->
 %% ── try_acquire (non-blocking) ──────────────────────────────────────
 %% Checks for conflict and either grants immediately or returns
 %% `unavailable` — never queues the request.
-handle_call({try_acquire, Resource, Mode, AgentId, Opts}, _From, State) ->
+do_handle_call({try_acquire, Resource, Mode, AgentId, Opts}, _From, State) ->
     case check_conflict(Resource, Mode, AgentId) of
         no_conflict ->
             {LockRef, FToken, NewState} = grant_lock(Resource, Mode, AgentId, Opts, State),
@@ -206,7 +257,7 @@ handle_call({try_acquire, Resource, Mode, AgentId, Opts}, _From, State) ->
     end;
 
 %% ── release ─────────────────────────────────────────────────────────
-handle_call({release, LockRef, AgentId}, _From, State) ->
+do_handle_call({release, LockRef, AgentId}, _From, State) ->
     case ets:lookup(?ETS_LOCKS, LockRef) of
         [#lock{agent_id = AgentId, resource = Resource}] ->
             ets:delete(?ETS_LOCKS, LockRef),
@@ -226,7 +277,7 @@ handle_call({release, LockRef, AgentId}, _From, State) ->
     end;
 
 %% ── renew ───────────────────────────────────────────────────────────
-handle_call({renew, LockRef, Opts}, _From, State) ->
+do_handle_call({renew, LockRef, Opts}, _From, State) ->
     case ets:lookup(?ETS_LOCKS, LockRef) of
         [Lock = #lock{}] ->
             TtlMs = maps:get(ttl_ms, Opts, 30000),
@@ -239,29 +290,44 @@ handle_call({renew, LockRef, Opts}, _From, State) ->
             {reply, {error, not_found}, State}
     end;
 %% ── fencing_seq accessors ───────────────────────────────────────
-handle_call(get_fencing_seq, _From, #state{fencing_seq = FSeq} = State) ->
+do_handle_call(get_fencing_seq, _From, #state{fencing_seq = FSeq} = State) ->
     {reply, FSeq, State};
 
-handle_call({set_fencing_seq, Seq}, _From, State) when is_integer(Seq), Seq >= 0 ->
-    {reply, ok, State#state{fencing_seq = max(Seq, State#state.fencing_seq)}};
+do_handle_call({set_fencing_seq, Seq}, _From, State) when is_integer(Seq), Seq >= 0 ->
+    State1 = State#state{fencing_seq = max(Seq, State#state.fencing_seq)},
+    {reply, ok, ensure_reserved(State1)};
 
 %% ── resource introspection ─────────────────────────────────────────
-handle_call({resource_info, Resource}, _From, State) ->
+do_handle_call({resource_info, Resource}, _From, State) ->
     Info = build_resource_info(Resource, State),
     {reply, Info, State};
 
-handle_call({last_holder, Resource}, _From, State) ->
+do_handle_call({last_holder, Resource}, _From, State) ->
     {reply, get_last_holder(Resource, State), State};
 
-handle_call(_Request, _From, State) ->
+do_handle_call(_Request, _From, State) ->
     {reply, {error, unknown_request}, State}.
 
+handle_cast({drop_agent, AgentId}, State) ->
+    delete_waiters(fun(#wait_entry{agent_id = A}) -> A =:= AgentId end),
+    pluto_deadlock:remove_edge(AgentId),
+    {noreply, State};
+handle_cast({drop_waiters, AgentId, Pid}, State) ->
+    Dropped = delete_waiters(fun(#wait_entry{agent_id = A, session_pid = P}) ->
+                                     A =:= AgentId andalso P =:= Pid
+                             end),
+    case Dropped > 0 andalso
+         ets:match_object(?ETS_WAITERS, {'_', #wait_entry{agent_id = AgentId, _ = '_'}}) =:= [] of
+        true  -> pluto_deadlock:remove_edge(AgentId);
+        false -> ok
+    end,
+    {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
 %% ── Periodic expiry sweep ───────────────────────────────────────────
 handle_info(sweep_expired, State) ->
-    NewState = sweep_expired_locks(State),
+    NewState = bound_last_holders(sweep_expired_locks(State)),
     sweep_expired_waiters(),
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep_expired),
     {noreply, NewState};
@@ -359,29 +425,154 @@ has_conflict(read, Locks) ->
 
 %% @private Create a lock record and insert it into ETS.
 grant_lock(Resource, Mode, AgentId, Opts, State) ->
-    #state{fencing_seq = FSeq, lock_counter = LC} = State,
-    NewFSeq = FSeq + 1,
-    NewLC   = LC + 1,
-    LockRef = iolist_to_binary(io_lib:format("LOCK-~w", [NewLC])),
     TtlMs   = maps:get(ttl_ms, Opts, 30000),
     SessId  = maps:get(session_id, Opts, <<>>),
+    {LockRef, FToken, NewState} =
+        insert_lock(Resource, Mode, AgentId, SessId, TtlMs, State),
+    %% Log lock acquisition event
+    pluto_event_log:log(lock_acquired, #{agent_id => AgentId, resource => Resource,
+                                         lock_ref => LockRef, fencing_token => FToken}),
+    {LockRef, FToken, NewState}.
 
+%% @private Issue the next fencing token and insert a new lock under
+%% LOCK-<token>. Never overwrites an existing lock: a ref collision
+%% (which would mean the fencing counter went backwards) is logged and
+%% skipped.
+insert_lock(Resource, Mode, AgentId, SessId, TtlMs, State) ->
+    {FToken, State1} = next_token(State),
+    LockRef = <<"LOCK-", (integer_to_binary(FToken))/binary>>,
+    Now = pluto_lease:now_ms(),
     Lock = #lock{
         lock_ref      = LockRef,
         resource      = Resource,
         mode          = Mode,
         agent_id      = AgentId,
         session_id    = SessId,
-        fencing_token = NewFSeq,
-        expires_at    = pluto_lease:make_expires_at(TtlMs),
-        inserted_at   = pluto_lease:now_ms()
+        fencing_token = FToken,
+        expires_at    = Now + TtlMs,
+        inserted_at   = Now
     },
-    ets:insert(?ETS_LOCKS, Lock),
-    NewState = State#state{fencing_seq = NewFSeq, lock_counter = NewLC},
-    %% Log lock acquisition event
-    pluto_event_log:log(lock_acquired, #{agent_id => AgentId, resource => Resource,
-                                         lock_ref => LockRef, fencing_token => NewFSeq}),
-    {LockRef, NewFSeq, NewState}.
+    case ets:insert_new(?ETS_LOCKS, Lock) of
+        true ->
+            {LockRef, FToken, State1};
+        false ->
+            ?LOG_ERROR("pluto_lock_mgr: lock ref ~s already in use -- fencing "
+                       "counter was behind; skipping ahead", [LockRef]),
+            insert_lock(Resource, Mode, AgentId, SessId, TtlMs,
+                        State1#state{fencing_seq = max(FToken, max_ets_fencing())})
+    end.
+
+%% @private Next fencing token, reserving (and persisting) a new block
+%% before the current one runs out.
+next_token(#state{fencing_seq = Seq} = State) ->
+    State1 = ensure_reserved(State#state{fencing_seq = Seq + 1}),
+    {Seq + 1, State1}.
+
+ensure_reserved(#state{fencing_seq = Seq, fencing_ceiling = Ceil} = State)
+  when Seq =< Ceil ->
+    State;
+ensure_reserved(State) ->
+    reserve_block(State).
+
+%% @private Persist ceiling = seq + block before issuing tokens from it.
+reserve_block(#state{fencing_seq = Seq, hwm_path = Path} = State) ->
+    Ceil = Seq + ?FENCING_BLOCK,
+    case write_hwm(Path, Ceil) of
+        ok -> ok;
+        {error, Reason} ->
+            ?LOG_ERROR("pluto_lock_mgr: cannot persist fencing high-water "
+                       "mark to ~s: ~p", [Path, Reason])
+    end,
+    State#state{fencing_ceiling = Ceil}.
+
+read_hwm(undefined) -> 0;
+read_hwm(Path) ->
+    case file:read_file(Path) of
+        {ok, Bin} ->
+            try binary_to_integer(string:trim(Bin))
+            catch _:_ ->
+                ?LOG_ERROR("pluto_lock_mgr: unreadable ~s", [Path]),
+                0
+            end;
+        _ -> 0
+    end.
+
+write_hwm(undefined, _Ceil) -> ok;
+write_hwm(Path, Ceil) ->
+    Tmp = Path ++ ".tmp",
+    filelib:ensure_dir(Path),
+    case file:open(Tmp, [write, raw, binary]) of
+        {ok, Fd} ->
+            R = case file:write(Fd, integer_to_binary(Ceil)) of
+                    ok -> file:sync(Fd);
+                    E  -> E
+                end,
+            file:close(Fd),
+            case R of
+                ok -> file:rename(Tmp, Path);
+                _  -> R
+            end;
+        Err -> Err
+    end.
+
+%% @private Highest fencing token / LOCK-N number still in ETS_LOCKS
+%% (the table outlives this process).
+max_ets_fencing() ->
+    ets:foldl(fun(#lock{fencing_token = FT, lock_ref = Ref}, Max) ->
+                      max(Max, max(int_or_zero(FT), ref_number(<<"LOCK-">>, Ref)))
+              end, 0, ?ETS_LOCKS).
+
+%% Waiters are not persisted, so seeding only from ETS restarted WAIT-N
+%% at 1 after every restart, and a client still holding an old wait_ref
+%% could match a new, unrelated grant. Seeding from wall-clock
+%% microseconds keeps refs unique across restarts (counter increments
+%% stay far below 1e6 per second).
+max_wait_counter() ->
+    InEts = ets:foldl(fun({_Key, #wait_entry{wait_ref = Ref}}, Max) ->
+                              max(Max, ref_number(<<"WAIT-">>, Ref));
+                         (_, Max) -> Max
+                      end, 0, ?ETS_WAITERS),
+    max(InEts, erlang:system_time(microsecond)).
+
+ref_number(Prefix, Ref) when is_binary(Ref) ->
+    N = byte_size(Prefix),
+    case Ref of
+        <<Prefix:N/binary, Digits/binary>> ->
+            try binary_to_integer(Digits) catch _:_ -> 0 end;
+        _ -> 0
+    end;
+ref_number(_, _) -> 0.
+
+int_or_zero(N) when is_integer(N) -> N;
+int_or_zero(_) -> 0.
+
+%% @private Options accepted by acquire / try_acquire / renew.
+valid_opts(Opts) when is_map(Opts) ->
+    pluto_validate:is_ttl(maps:get(ttl_ms, Opts, 30000)) andalso
+    pluto_validate:is_max_wait(maps:get(max_wait_ms, Opts, undefined));
+valid_opts(_) ->
+    false.
+
+%% @private Delete the waiters matching Pred; returns how many.
+delete_waiters(Pred) ->
+    ets:foldl(fun({Key, #wait_entry{} = W}, N) ->
+                      case Pred(W) of
+                          true  -> ets:delete(?ETS_WAITERS, Key), N + 1;
+                          false -> N
+                      end;
+                 (_, N) -> N
+              end, 0, ?ETS_WAITERS).
+
+%% @private Keep at most MAX_LAST_HOLDERS entries (newest by released_at).
+bound_last_holders(#state{last_holders = LH} = State)
+  when map_size(LH) =< ?MAX_LAST_HOLDERS ->
+    State;
+bound_last_holders(#state{last_holders = LH} = State) ->
+    Sorted = lists:sort(fun({_, A}, {_, B}) ->
+                                maps:get(released_at, A, 0) >= maps:get(released_at, B, 0)
+                        end, maps:to_list(LH)),
+    Kept = lists:sublist(Sorted, ?MAX_LAST_HOLDERS),
+    State#state{last_holders = maps:from_list(Kept)}.
 
 %% @private Add a request to the wait queue for a resource.
 enqueue_waiter(Resource, Mode, AgentId, Opts, State) ->
@@ -392,9 +583,17 @@ enqueue_waiter(Resource, Mode, AgentId, Opts, State) ->
     SessId  = maps:get(session_id, Opts, <<>>),
     SessPid = maps:get(session_pid, Opts, undefined),
 
+    %% No max_wait_ms given: the server-wide default_max_wait_ms applies
+    %% (config value `infinity' keeps a waiter queued indefinitely).
     MaxWaitUntil = case maps:get(max_wait_ms, Opts, undefined) of
-                       undefined -> infinity;
-                       MaxMs     -> Now + MaxMs
+                       undefined ->
+                           case pluto_config:get(default_max_wait_ms,
+                                                 ?DEFAULT_MAX_WAIT_MS) of
+                               D when is_integer(D), D >= 0 -> Now + D;
+                               _ -> infinity
+                           end;
+                       MaxMs ->
+                           Now + MaxMs
                    end,
 
     Entry = #wait_entry{
@@ -442,7 +641,25 @@ advance_queue(Resource, State) ->
 
 advance_waiters([], _Resource, State) ->
     State;
+advance_waiters([{Key, #wait_entry{session_pid = Pid, agent_id = AgentId} = Entry} | Rest],
+                Resource, State)
+  when is_pid(Pid), node(Pid) =:= node() ->
+    case is_process_alive(Pid) of
+        true ->
+            advance_live_waiter(Key, Entry, Rest, Resource, State);
+        false ->
+            %% The session that queued this request is gone: a grant
+            %% pushed to it would be lost while the lock sat unused.
+            ?LOG_INFO("Dropping waiter of ~s on ~s (session ended)",
+                      [AgentId, Resource]),
+            ets:delete(?ETS_WAITERS, Key),
+            pluto_deadlock:remove_edge(AgentId),
+            advance_waiters(Rest, Resource, State)
+    end;
 advance_waiters([{Key, Entry} | Rest], Resource, State) ->
+    advance_live_waiter(Key, Entry, Rest, Resource, State).
+
+advance_live_waiter(Key, Entry, Rest, Resource, State) ->
     #wait_entry{mode = Mode, agent_id = AgentId} = Entry,
     case check_conflict(Resource, Mode, AgentId) of
         no_conflict ->
@@ -472,23 +689,8 @@ notify_lock_granted(#wait_entry{session_pid = Pid, wait_ref = WaitRef,
                                 mode = WaitMode, session_id = WSessId,
                                 ttl_ms = TtlMs},
                     State) ->
-    #state{fencing_seq = FSeq, lock_counter = LC} = State,
-    NewFSeq = FSeq + 1,
-    NewLC   = LC + 1,
-    LockRef = iolist_to_binary(io_lib:format("LOCK-~w", [NewLC])),
-
-    %% Create the lock using the mode from the wait entry
-    Lock = #lock{
-        lock_ref      = LockRef,
-        resource      = Resource,
-        mode          = WaitMode,
-        agent_id      = AgentId,
-        session_id    = WSessId,
-        fencing_token = NewFSeq,
-        expires_at    = pluto_lease:make_expires_at(TtlMs),
-        inserted_at   = pluto_lease:now_ms()
-    },
-    ets:insert(?ETS_LOCKS, Lock),
+    {LockRef, NewFSeq, NewState} =
+        insert_lock(Resource, WaitMode, AgentId, WSessId, TtlMs, State),
 
     %% Push the lock_granted event to the session process
     Event = #{
@@ -502,7 +704,7 @@ notify_lock_granted(#wait_entry{session_pid = Pid, wait_ref = WaitRef,
     %% Log the event
     pluto_event_log:log(lock_granted, #{agent_id => AgentId, resource => Resource,
                                         lock_ref => LockRef, fencing_token => NewFSeq}),
-    State#state{fencing_seq = NewFSeq, lock_counter = NewLC}.
+    NewState.
 
 %% @private Deliver a waiter event: straight to a TCP session process, or
 %% through the agent's inbox for HTTP agents.

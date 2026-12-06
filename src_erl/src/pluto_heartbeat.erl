@@ -23,7 +23,8 @@
     sweep_ms       :: non_neg_integer(),
     timeout_ms     :: non_neg_integer(),
     reminder_ms    :: non_neg_integer(),
-    inbox_sweep_ms :: non_neg_integer()
+    inbox_sweep_ms :: non_neg_integer(),
+    janitor_ms     :: non_neg_integer()
 }).
 
 %%====================================================================
@@ -54,10 +55,13 @@ init([]) ->
     erlang:send_after(SweepMs, self(), sweep),
     erlang:send_after(ReminderMs, self(), remind),
     erlang:send_after(InboxSweepMs, self(), sweep_inbox),
+    JanitorMs    = pluto_config:get(janitor_interval_ms, 600000),
+    erlang:send_after(JanitorMs, self(), janitor),
     ?LOG_INFO("pluto_heartbeat started (sweep=~wms, timeout=~wms, reminder=~wms, inbox_sweep=~wms)",
               [SweepMs, TimeoutMs, ReminderMs, InboxSweepMs]),
     {ok, #state{sweep_ms = SweepMs, timeout_ms = TimeoutMs,
-                reminder_ms = ReminderMs, inbox_sweep_ms = InboxSweepMs}}.
+                reminder_ms = ReminderMs, inbox_sweep_ms = InboxSweepMs,
+                janitor_ms = JanitorMs}}.
 
 handle_call(_Request, _From, State) ->
     {reply, ok, State}.
@@ -86,10 +90,12 @@ handle_info(sweep, #state{sweep_ms = SweepMs, timeout_ms = TimeoutMs} = State) -
                         end,
                         %% Clean up liveness entry
                         ets:delete(?ETS_LIVENESS, SessionId),
-                        %% If agent_id isn't handled by session cleanup
+                        %% The killed session never runs its cleanup.
+                        %% Only unregister the agent if it is still bound
+                        %% to this session (it may have moved on).
                         case AgentId of
                             undefined -> ok;
-                            _         -> pluto_msg_hub:unregister_agent(AgentId)
+                            _ -> pluto_msg_hub:unregister_session(AgentId, SessionId)
                         end;
                     [] ->
                         %% Stale liveness entry — clean it up
@@ -100,8 +106,9 @@ handle_info(sweep, #state{sweep_ms = SweepMs, timeout_ms = TimeoutMs} = State) -
         end
     end, AllEntries),
 
-    %% Also sweep HTTP sessions with per-session TTL
-    sweep_http_sessions(Now),
+    %% Also sweep HTTP sessions with per-session TTL. Their last_seen is
+    %% wall-clock (system) time, not monotonic time.
+    sweep_http_sessions(erlang:system_time(millisecond)),
 
     erlang:send_after(SweepMs, self(), sweep),
     {noreply, State};
@@ -120,6 +127,11 @@ handle_info(remind, #state{reminder_ms = ReminderMs} = State) ->
                            "all its locks.">>
     }),
     erlang:send_after(ReminderMs, self(), remind),
+    {noreply, State};
+
+handle_info(janitor, #state{janitor_ms = JanitorMs} = State) ->
+    pluto_msg_hub:janitor(),
+    erlang:send_after(JanitorMs, self(), janitor),
     {noreply, State};
 
 handle_info(sweep_inbox, #state{inbox_sweep_ms = InboxSweepMs} = State) ->
@@ -143,13 +155,16 @@ sweep_http_sessions(Now) ->
     lists:foreach(fun(#http_session{token = Token, agent_id = AgentId,
                                      session_id = SessId, ttl_ms = TtlMs,
                                      last_seen = LastSeen}) ->
-        case Now - LastSeen > TtlMs of
+        %% A non-integer TTL (never valid) expires the session too.
+        Expired = not (is_integer(TtlMs) andalso is_integer(LastSeen))
+                  orelse Now - LastSeen > TtlMs,
+        case Expired of
             true ->
-                ?LOG_WARN("HTTP session ~s (agent ~s) expired (TTL ~wms)",
+                ?LOG_WARN("HTTP session ~s (agent ~s) expired (TTL ~p ms)",
                           [SessId, AgentId, TtlMs]),
                 ets:delete(?ETS_HTTP_SESSIONS, Token),
-                ets:delete(?ETS_SESSIONS, SessId),
-                pluto_msg_hub:unregister_agent(AgentId);
+                pluto_msg_hub:unregister_session(AgentId, SessId),
+                ets:delete(?ETS_SESSIONS, SessId);
             false ->
                 ok
         end

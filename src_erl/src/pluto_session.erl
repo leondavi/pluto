@@ -51,18 +51,15 @@
 -include("pluto.hrl").
 
 %% API
--export([start/1, build_recovery_prompt/1]).
+-export([start/1]).
+
+%% Shared with pluto_session_ops (request handlers moved there).
+-export([send_json/2, send_error/2, to_bin/1, parse_mode/1]).
 
 %% Internal entry point (called by proc_lib)
 -export([init/1]).
 
-%% Session loop state
--record(sess, {
-    socket     :: gen_tcp:socket(),
-    session_id :: binary(),
-    agent_id   :: binary() | undefined,  %% set after register
-    buffer     :: binary()               %% partial line accumulator
-}).
+-include("pluto_session.hrl").
 
 %%====================================================================
 %% API
@@ -160,7 +157,19 @@ loop(#sess{socket = Sock} = S) ->
         %% ── Catch-all ───────────────────────────────────────────
         _Other ->
             loop(S)
+    after idle_timeout(S) ->
+        %% A connection that never registered and has been silent this
+        %% long is closed (registered sessions are policed by the
+        %% heartbeat sweeper instead).
+        gen_tcp:close(Sock),
+        cleanup(S)
     end.
+
+%% @private Idle limit for a socket that has not registered yet.
+idle_timeout(#sess{agent_id = undefined}) ->
+    pluto_config:get(unregistered_idle_timeout_ms, 60000);
+idle_timeout(_) ->
+    infinity.
 
 %%====================================================================
 %% Line processing
@@ -187,9 +196,25 @@ handle_line(Line, #sess{socket = Sock, session_id = SessId} = S) ->
 
     case pluto_protocol_json:decode(Line) of
         {ok, Msg} ->
-            handle_request(Msg, S);
+            safe_handle_request(Msg, S);
         {error, _} ->
             send_error(Sock, ?ERR_BAD_REQUEST),
+            S
+    end.
+
+%% @private One failing request must not kill the session (which would
+%% skip cleanup and leave the agent looking connected): reply with an
+%% error and keep serving.
+safe_handle_request(Msg, #sess{socket = Sock} = S) ->
+    try
+        handle_request(Msg, S)
+    catch
+        Class:Reason:Stack ->
+            ?LOG_ERROR("Session ~s: request ~p failed: ~p:~p~n~p",
+                       [S#sess.session_id, maps:get(<<"op">>, Msg, undefined),
+                        Class, Reason, Stack]),
+            send_json(Sock, #{<<"status">> => ?STATUS_ERROR,
+                              <<"reason">> => ?ERR_INTERNAL_ERROR}),
             S
     end.
 
@@ -271,11 +296,11 @@ handle_request(#{<<"op">> := ?OP_UNREGISTER}, S) ->
 handle_request(#{<<"op">> := ?OP_SNAPSHOT_SELF}, S) ->
     pluto_stats:inc(total_requests),
     pluto_stats:inc(coordination_requests),
-    handle_snapshot_self(S);
+    pluto_session_ops:handle_snapshot_self(S);
 handle_request(#{<<"op">> := ?OP_RESTORE_FROM_SNAPSHOT} = Msg, S) ->
     pluto_stats:inc(total_requests),
     pluto_stats:inc(coordination_requests),
-    handle_restore_from_snapshot(Msg, S);
+    pluto_session_ops:handle_restore_from_snapshot(Msg, S);
 handle_request(#{<<"op">> := ?OP_ACQUIRE} = Msg, S) ->
     pluto_stats:inc(total_requests),
     pluto_stats:inc(coordination_requests),
@@ -314,14 +339,14 @@ handle_request(#{<<"op">> := ?OP_ACK_EVENTS} = Msg, S) ->
 handle_request(#{<<"op">> := ?OP_TASK_ASSIGN} = Msg, S) ->
     pluto_stats:inc(total_requests),
     pluto_stats:inc(coordination_requests),
-    handle_task_assign(Msg, S);
+    pluto_session_ops:handle_task_assign(Msg, S);
 handle_request(#{<<"op">> := ?OP_TASK_UPDATE} = Msg, S) ->
     pluto_stats:inc(total_requests),
     pluto_stats:inc(coordination_requests),
-    handle_task_update(Msg, S);
+    pluto_session_ops:handle_task_update(Msg, S);
 handle_request(#{<<"op">> := ?OP_TASK_LIST} = Msg, S) ->
     pluto_stats:inc(total_requests),
-    handle_task_list(Msg, S);
+    pluto_session_ops:handle_task_list(Msg, S);
 %% ── Agent discovery by attributes ───────────────────────────────────
 handle_request(#{<<"op">> := ?OP_FIND_AGENTS} = Msg, S) ->
     pluto_stats:inc(total_requests),
@@ -347,19 +372,19 @@ handle_request(#{<<"op">> := ?OP_TRY_ACQUIRE} = Msg, S) ->
 %% ── Resource introspection (v0.2.42) ────────────────────────────────
 handle_request(#{<<"op">> := ?OP_RESOURCE_INFO} = Msg, S) ->
     pluto_stats:inc(total_requests),
-    handle_resource_info(Msg, S);
+    pluto_session_ops:handle_resource_info(Msg, S);
 %% ── Agent presence & status query ───────────────────────────────────
 handle_request(#{<<"op">> := ?OP_AGENT_STATUS} = Msg, S) ->
     pluto_stats:inc(total_requests),
-    handle_agent_status(Msg, S);
+    pluto_session_ops:handle_agent_status(Msg, S);
 %% ── Batch work distribution ─────────────────────────────────────────
 handle_request(#{<<"op">> := ?OP_TASK_BATCH} = Msg, S) ->
     pluto_stats:inc(total_requests),
     pluto_stats:inc(coordination_requests),
-    handle_task_batch(Msg, S);
+    pluto_session_ops:handle_task_batch(Msg, S);
 handle_request(#{<<"op">> := ?OP_TASK_PROGRESS}, S) ->
     pluto_stats:inc(total_requests),
-    handle_task_progress(S);
+    pluto_session_ops:handle_task_progress(S);
 handle_request(#{<<"op">> := _}, S) ->
     send_error(S#sess.socket, ?ERR_UNKNOWN_OP),
     S;
@@ -377,11 +402,30 @@ handle_request(_, S) ->
 %% agents can send messages to this agent_id and pluto_msg_hub will
 %% deliver them by sending {pluto_event, ...} to this session process.
 %% Returns: session_id, agent_id, heartbeat_interval_ms.
-handle_register(#{<<"agent_id">> := AgentId} = Msg, #sess{socket = Sock,
-                                                           session_id = SessId} = S)
+handle_register(_Msg, #sess{socket = Sock, agent_id = Current} = S)
+  when Current =/= undefined ->
+    %% One agent per connection: a second register would orphan the
+    %% first identity (and its cleanup) on this socket.
+    send_json(Sock, #{<<"status">> => ?STATUS_ERROR,
+                      <<"reason">> => ?ERR_ALREADY_REGISTERED,
+                      <<"agent_id">> => Current,
+                      <<"detail">> => <<"this connection is already registered; "
+                                        "open a new connection for another agent">>}),
+    S;
+handle_register(#{<<"agent_id">> := AgentId} = Msg, #sess{socket = Sock} = S)
   when is_binary(AgentId), AgentId =/= <<>> ->
+    case pluto_validate:attributes(Msg) of
+        {ok, Attrs0} -> do_register(AgentId, Attrs0, Msg, S);
+        {error, Detail} ->
+            send_json(Sock, pluto_validate:error_reply(Detail)),
+            S
+    end;
+handle_register(_, #sess{socket = Sock} = S) ->
+    send_error(Sock, ?ERR_BAD_REQUEST),
+    S.
+
+do_register(AgentId, Attrs0, Msg, #sess{socket = Sock, session_id = SessId} = S) ->
     Token = maps:get(<<"token">>, Msg, undefined),
-    Attrs0 = maps:get(<<"attributes">>, Msg, #{}),
     %% Pass optional session_id from client as resume_session_id hint
     Attrs = case maps:find(<<"session_id">>, Msg) of
         {ok, RSessId} when is_binary(RSessId), RSessId =/= <<>> ->
@@ -402,7 +446,7 @@ handle_register(#{<<"agent_id">> := AgentId} = Msg, #sess{socket = Sock,
                         <<"agent_id">>             => AgentId,
                         <<"heartbeat_interval_ms">> => HbMs,
                         <<"reclaimed_locks">>       => ReclaimedLocks,
-                        <<"guide">>                => tcp_registration_guide(HbMs)
+                        <<"guide">>                => pluto_guide_text:tcp_registration_guide(HbMs)
                     }),
                     pluto_event_log:log(agent_registered, #{agent_id => AgentId,
                                                             session_id => RetSessId}),
@@ -419,7 +463,7 @@ handle_register(#{<<"agent_id">> := AgentId} = Msg, #sess{socket = Sock,
                         <<"heartbeat_interval_ms">> => HbMs,
                         <<"resumed">>              => true,
                         <<"reclaimed_locks">>       => ReclaimedLocks,
-                        <<"guide">>                => tcp_registration_guide(HbMs)
+                        <<"guide">>                => pluto_guide_text:tcp_registration_guide(HbMs)
                     }),
                     pluto_event_log:log(agent_registered, #{agent_id => AgentId,
                                                             session_id => RetSessId,
@@ -436,12 +480,15 @@ handle_register(#{<<"agent_id">> := AgentId} = Msg, #sess{socket = Sock,
                         <<"agent_id">>             => ActualAgentId,
                         <<"heartbeat_interval_ms">> => HbMs,
                         <<"reclaimed_locks">>       => ReclaimedLocks,
-                        <<"guide">>                => tcp_registration_guide(HbMs)
+                        <<"guide">>                => pluto_guide_text:tcp_registration_guide(HbMs)
                     }),
                     pluto_event_log:log(agent_registered, #{agent_id => ActualAgentId,
                                                             requested_id => AgentId,
                                                             session_id => RetSessId}),
-                    S#sess{agent_id = ActualAgentId, session_id = RetSessId}
+                    S#sess{agent_id = ActualAgentId, session_id = RetSessId};
+                {error, bad_request} ->
+                    send_error(Sock, ?ERR_BAD_REQUEST),
+                    S
             end;
         {error, unauthorized} ->
             pluto_event_log:log(auth_failure, #{agent_id => AgentId, reason => bad_token}),
@@ -450,101 +497,17 @@ handle_register(#{<<"agent_id">> := AgentId} = Msg, #sess{socket = Sock,
                 <<"reason">> => ?ERR_UNAUTHORIZED
             }),
             S
-    end;
-handle_register(_, #sess{socket = Sock} = S) ->
-    send_error(Sock, ?ERR_BAD_REQUEST),
-    S.
+    end.
 
 %% ── Unregister ──────────────────────────────────────────────────────
 %% Explicit graceful unregister: marks the agent disconnected immediately
 %% (same path as TCP-close) so it appears in Disconnected rather than Live.
 handle_unregister(#sess{socket = Sock, agent_id = AgentId, session_id = SessId} = S) ->
     ?LOG_INFO("Session ~s (agent ~s) unregistered cleanly", [SessId, AgentId]),
-    pluto_msg_hub:unregister_agent(AgentId),
+    pluto_msg_hub:unregister_agent(AgentId, self()),
     pluto_stats:inc(agents_unregistered_clean),
     send_json(Sock, #{<<"status">> => ?STATUS_OK}),
     S#sess{agent_id = undefined}.
-
-%% ── Snapshot self ───────────────────────────────────────────────────
-%% Returns a JSON `.plut` payload + a markdown `prompt` the agent can save
-%% to disk. The agent presents the .plut later (after register) to restore
-%% its identity, attributes, subscriptions, and any still-held locks.
-handle_snapshot_self(#sess{socket = Sock, agent_id = AgentId} = S) ->
-    case pluto_msg_hub:capture_snapshot(AgentId) of
-        {ok, Snapshot} ->
-            Prompt = build_recovery_prompt(Snapshot),
-            send_json(Sock, #{
-                <<"status">> => ?STATUS_OK,
-                <<"plut">>   => Snapshot,
-                <<"prompt">> => Prompt
-            });
-        {error, not_found} ->
-            send_error(Sock, ?ERR_NOT_FOUND)
-    end,
-    S.
-
-%% ── Restore from snapshot ───────────────────────────────────────────
-%% The agent must already be registered (any normal `register` op). This
-%% overlays the snapshot state and flips status to `recovered_from_file`.
-handle_restore_from_snapshot(#{<<"plut">> := Snapshot},
-                             #sess{socket = Sock, agent_id = AgentId} = S)
-  when is_map(Snapshot) ->
-    case pluto_msg_hub:restore_from_snapshot(AgentId, Snapshot) of
-        {ok, Result} ->
-            send_json(Sock, Result);
-        {error, not_registered} ->
-            send_error(Sock, ?ERR_NOT_REGISTERED);
-        {error, Reason} ->
-            send_json(Sock, #{<<"status">> => ?STATUS_ERROR,
-                              <<"reason">> => atom_to_binary(Reason, utf8)})
-    end,
-    S;
-handle_restore_from_snapshot(_, #sess{socket = Sock} = S) ->
-    send_error(Sock, ?ERR_BAD_REQUEST),
-    S.
-
-%% @private Build a markdown recovery prompt for the agent.
-build_recovery_prompt(Snapshot) ->
-    AgentId   = maps:get(<<"agent_id">>, Snapshot, <<"unknown">>),
-    TakenAt   = maps:get(<<"taken_at">>, Snapshot, 0),
-    Locks     = maps:get(<<"held_locks">>, Snapshot, []),
-    Subs      = maps:get(<<"subscriptions">>, Snapshot, []),
-    LockCount = length(Locks),
-    SubCount  = length(Subs),
-    iolist_to_binary([
-        <<"# Pluto Agent Recovery — ">>, AgentId, <<"\n\n">>,
-        <<"You were previously registered with Pluto as `">>, AgentId, <<"` and\n">>,
-        <<"took a self-snapshot at unix-ms ">>, integer_to_binary(TakenAt), <<".\n\n">>,
-        <<"## Step 1 — Re-register on Pluto\n\n">>,
-        <<"Send the standard register op first to claim your name:\n\n">>,
-        <<"```json\n">>,
-        <<"{\"op\":\"register\",\"agent_id\":\"">>, AgentId, <<"\"}\n">>,
-        <<"```\n\n">>,
-        <<"## Step 2 — Restore your saved state\n\n">>,
-        <<"Send the contents of the `.plut` file as the `plut` field:\n\n">>,
-        <<"```json\n">>,
-        <<"{\"op\":\"restore_from_snapshot\",\"plut\": <contents of agent.plut>}\n">>,
-        <<"```\n\n">>,
-        <<"On success Pluto returns `reclaimed_locks` (still held) and\n">>,
-        <<"`lost_locks` (released since snapshot — re-acquire if needed).\n">>,
-        <<"Your status will become `recovered_from_file`.\n\n">>,
-        <<"## Step 3 — Recover your own context\n\n">>,
-        <<"Pluto only restores coordination state; you must rebuild domain\n">>,
-        <<"context yourself. Suggested checklist:\n\n">>,
-        <<"- Read your project root `CLAUDE.md` / `README.md` for active goals.\n">>,
-        <<"- Inspect `git log -20` and `git status` to see what changed while you were offline.\n">>,
-        <<"- Re-poll your Pluto inbox for messages (delivered automatically on register).\n">>,
-        <<"- Verify each entry in `reclaimed_locks` (">>,
-            integer_to_binary(LockCount), <<" locks at snapshot time) is still safe to hold.\n">>,
-        <<"- Re-confirm topic subscriptions (">>,
-            integer_to_binary(SubCount), <<" topics at snapshot time).\n">>,
-        <<"- Check the orchestrator/coordinator for new task assignments.\n">>,
-        <<"- If any held resource has changed hands, release before reusing.\n\n">>,
-        <<"## Status semantics\n\n">>,
-        <<"- `recovered`           — Pluto remembered you within grace period.\n">>,
-        <<"- `recovered_from_file` — you presented a `.plut` snapshot to restore.\n">>,
-        <<"\nProceed with your prior assignment unless the orchestrator says otherwise.\n">>
-    ]).
 
 %% ── Ping ────────────────────────────────────────────────────────────
 handle_ping(#sess{socket = Sock} = S) ->
@@ -573,8 +536,10 @@ handle_acquire(Msg, #sess{socket = Sock, session_id = SessId,
                     %% ACL check
                     case pluto_policy:check_acl(AgentId, Resource, Mode) of
                         ok ->
-                            TtlMs  = maps:get(<<"ttl_ms">>, Msg, 30000),
-                            MaxWait = maps:get(<<"max_wait_ms">>, Msg, undefined),
+                          case lock_opts(Msg) of
+                           {error, Detail} ->
+                            send_json(Sock, pluto_validate:error_reply(Detail));
+                           {ok, TtlMs, MaxWait} ->
                             Opts = #{
                                 ttl_ms      => TtlMs,
                                 max_wait_ms => MaxWait,
@@ -604,7 +569,8 @@ handle_acquire(Msg, #sess{socket = Sock, session_id = SessId,
                                         <<"status">> => ?STATUS_ERROR,
                                         <<"reason">> => to_bin(Reason)
                                     })
-                            end;
+                            end
+                          end;
                         {error, unauthorized} ->
                             pluto_event_log:log(acl_denied, #{agent_id => AgentId,
                                                               resource => Resource,
@@ -644,15 +610,21 @@ handle_release(_, #sess{socket = Sock} = S) ->
 %% ── Renew lock ──────────────────────────────────────────────────────
 handle_renew(#{<<"lock_ref">> := LockRef} = Msg, #sess{socket = Sock} = S)
   when is_binary(LockRef) ->
-    TtlMs = maps:get(<<"ttl_ms">>, Msg, 30000),
-    case pluto_lock_mgr:renew(LockRef, #{ttl_ms => TtlMs}) of
-        ok ->
-            send_json(Sock, #{<<"status">> => ?STATUS_OK});
-        {error, not_found} ->
-            send_json(Sock, #{
-                <<"status">> => ?STATUS_ERROR,
-                <<"reason">> => ?ERR_NOT_FOUND
-            })
+    case pluto_validate:ttl_ms(Msg, 30000) of
+        {error, Detail} ->
+            send_json(Sock, pluto_validate:error_reply(Detail));
+        {ok, TtlMs} ->
+            case pluto_lock_mgr:renew(LockRef, #{ttl_ms => TtlMs}) of
+                ok ->
+                    send_json(Sock, #{<<"status">> => ?STATUS_OK});
+                {error, not_found} ->
+                    send_json(Sock, #{
+                        <<"status">> => ?STATUS_ERROR,
+                        <<"reason">> => ?ERR_NOT_FOUND
+                    });
+                {error, Reason} ->
+                    send_error(Sock, to_bin(Reason))
+            end
     end,
     S;
 handle_renew(_, #sess{socket = Sock} = S) ->
@@ -723,13 +695,18 @@ handle_list_agents(Msg, #sess{socket = Sock} = S) ->
 
 %% ── Event history ───────────────────────────────────────────────────
 handle_event_history(Msg, #sess{socket = Sock} = S) ->
-    SinceSeq = maps:get(<<"since_token">>, Msg, 0),
-    Limit    = maps:get(<<"limit">>, Msg, 100),
-    Events   = pluto_event_log:query(SinceSeq, Limit),
-    send_json(Sock, #{
-        <<"status">> => ?STATUS_OK,
-        <<"events">> => Events
-    }),
+    case {pluto_validate:since(Msg, 0), pluto_validate:limit(Msg, 100)} of
+        {{ok, SinceSeq}, {ok, Limit}} ->
+            Events = pluto_event_log:query(SinceSeq, Limit),
+            send_json(Sock, #{
+                <<"status">> => ?STATUS_OK,
+                <<"events">> => Events
+            });
+        {{error, Detail}, _} ->
+            send_json(Sock, pluto_validate:error_reply(Detail));
+        {_, {error, Detail}} ->
+            send_json(Sock, pluto_validate:error_reply(Detail))
+    end,
     S.
 
 %% ── Message delivery acknowledgment ─────────────────────────────────
@@ -764,105 +741,6 @@ handle_ack_events(Msg, #sess{socket = Sock, agent_id = AgentId} = S) ->
             send_error(Sock, ?ERR_BAD_REQUEST),
             S
     end.
-
-%% ── Task assignment ─────────────────────────────────────────────────
-%% Creates a server-tracked task with an immutable task_id.  The server
-%% stores the task, broadcasts a task_assigned event so all agents can
-%% observe progress, and tries to deliver it to the assigned agent's inbox
-%% if that agent is offline.
-handle_task_assign(#{<<"assignee">> := Assignee} = Msg,
-                   #sess{socket = Sock, agent_id = From} = S)
-  when is_binary(Assignee) ->
-    TaskId = generate_task_id(),
-    Description = maps:get(<<"description">>, Msg, <<>>),
-    Payload = maps:get(<<"payload">>, Msg, #{}),
-    Now = erlang:system_time(millisecond),
-    Task = #{
-        <<"task_id">>     => TaskId,
-        <<"from">>        => From,
-        <<"assigner">>    => From,
-        <<"assignee">>    => Assignee,
-        <<"description">> => Description,
-        <<"payload">>     => Payload,
-        <<"status">>      => <<"pending">>,
-        <<"created_at">>  => Now,
-        <<"updated_at">>  => Now
-    },
-    ets:insert(?ETS_TASKS, {TaskId, Task}),
-    %% Broadcast task_assigned to all connected agents
-    Event = #{
-        <<"event">>       => ?EVT_TASK_ASSIGNED,
-        <<"task_id">>     => TaskId,
-        <<"from">>        => From,
-        <<"assignee">>    => Assignee,
-        <<"description">> => Description,
-        <<"payload">>     => Payload
-    },
-    pluto_msg_hub:broadcast(From, Event),
-    pluto_event_log:log(task_assigned, #{task_id => TaskId, from => From,
-                                          assignee => Assignee}),
-    send_json(Sock, #{<<"status">> => ?STATUS_OK, <<"task_id">> => TaskId}),
-    S;
-handle_task_assign(_, #sess{socket = Sock} = S) ->
-    send_error(Sock, ?ERR_BAD_REQUEST),
-    S.
-
-%% ── Task status update ──────────────────────────────────────────────
-%% Agents report progress on a task.  Valid statuses include "in_progress",
-%% "complete", "failed".  A task_updated event is broadcast so all agents
-%% can track workflow progress in real time.
-handle_task_update(#{<<"task_id">> := TaskId, <<"status">> := NewStatus} = Msg,
-                   #sess{socket = Sock, agent_id = AgentId} = S)
-  when is_binary(TaskId), is_binary(NewStatus) ->
-    Result = maps:get(<<"result">>, Msg, #{}),
-    case ets:lookup(?ETS_TASKS, TaskId) of
-        [{TaskId, Task}] ->
-            Now = erlang:system_time(millisecond),
-            Updated = Task#{
-                <<"status">>     => NewStatus,
-                <<"result">>     => Result,
-                <<"updated_at">> => Now
-            },
-            ets:insert(?ETS_TASKS, {TaskId, Updated}),
-            %% Broadcast task_updated to all agents
-            Event = #{
-                <<"event">>   => ?EVT_TASK_UPDATED,
-                <<"task_id">> => TaskId,
-                <<"agent_id">> => AgentId,
-                <<"status">>  => NewStatus,
-                <<"result">>  => Result
-            },
-            pluto_msg_hub:broadcast(AgentId, Event),
-            pluto_event_log:log(task_updated, #{task_id => TaskId,
-                                                 agent_id => AgentId,
-                                                 status => NewStatus}),
-            send_json(Sock, #{<<"status">> => ?STATUS_OK});
-        [] ->
-            send_json(Sock, #{<<"status">> => ?STATUS_ERROR,
-                              <<"reason">> => ?ERR_NOT_FOUND})
-    end,
-    S;
-handle_task_update(_, #sess{socket = Sock} = S) ->
-    send_error(Sock, ?ERR_BAD_REQUEST),
-    S.
-
-%% ── Task list query ─────────────────────────────────────────────────
-%% Returns all server-tracked tasks with their current status, assignee,
-%% timestamps, and result payloads.
-handle_task_list(Msg, #sess{socket = Sock} = S) ->
-    AllTasks = [T || {_Id, T} <- ets:tab2list(?ETS_TASKS)],
-    %% Optional filters by assignee and/or status
-    FilterAssignee = maps:get(<<"assignee">>, Msg, undefined),
-    FilterStatus = maps:get(<<"status">>, Msg, undefined),
-    Filtered = lists:filter(fun(T) ->
-        MatchAssignee = (FilterAssignee =:= undefined) orelse
-                        (maps:get(<<"assignee">>, T, undefined) =:= FilterAssignee),
-        MatchStatus = (FilterStatus =:= undefined) orelse
-                      (maps:get(<<"status">>, T, undefined) =:= FilterStatus),
-        MatchAssignee andalso MatchStatus
-    end, AllTasks),
-    send_json(Sock, #{<<"status">> => ?STATUS_OK, <<"tasks">> => Filtered}),
-    S.
 
 %% ── Agent discovery by attributes ───────────────────────────────────
 %% Find agents whose metadata matches all key-value pairs in the filter.
@@ -928,7 +806,10 @@ handle_try_acquire(Msg, #sess{socket = Sock, session_id = SessId,
                     Mode = parse_mode(maps:get(<<"mode">>, Msg, ?MODE_WRITE)),
                     case pluto_policy:check_acl(AgentId, Resource, Mode) of
                         ok ->
-                            TtlMs = maps:get(<<"ttl_ms">>, Msg, 30000),
+                          case pluto_validate:ttl_ms(Msg, 30000) of
+                           {error, Detail} ->
+                            send_json(Sock, pluto_validate:error_reply(Detail));
+                           {ok, TtlMs} ->
                             Opts = #{
                                 ttl_ms      => TtlMs,
                                 max_wait_ms => undefined,
@@ -946,8 +827,11 @@ handle_try_acquire(Msg, #sess{socket = Sock, session_id = SessId,
                                 unavailable ->
                                     send_json(Sock, #{
                                         <<"status">> => ?STATUS_UNAVAILABLE
-                                    })
-                            end;
+                                    });
+                                {error, Reason} ->
+                                    send_error(Sock, to_bin(Reason))
+                            end
+                          end;
                         {error, unauthorized} ->
                             send_json(Sock, #{
                                 <<"status">> => ?STATUS_ERROR,
@@ -960,145 +844,6 @@ handle_try_acquire(Msg, #sess{socket = Sock, session_id = SessId,
         error ->
             send_error(Sock, ?ERR_BAD_REQUEST)
     end,
-    S.
-
-%% ── Resource introspection (v0.2.42) ────────────────────────────────
-%% Return current holders, last known holder, queue length and queue for
-%% a named resource.  Read-only.
-handle_resource_info(Msg, #sess{socket = Sock} = S) ->
-    case maps:find(<<"resource">>, Msg) of
-        {ok, RawResource} ->
-            case pluto_resource:normalize(RawResource) of
-                {ok, Resource} ->
-                    Info = pluto_lock_mgr:resource_info(Resource),
-                    Last = case maps:get(last_holder, Info) of
-                               null -> null;
-                               undefined -> null;
-                               M -> M
-                           end,
-                    send_json(Sock, #{
-                        <<"status">>          => ?STATUS_OK,
-                        <<"resource">>        => Resource,
-                        <<"now_ms">>          => maps:get(now_ms, Info),
-                        <<"current_holders">> => maps:get(current_holders, Info),
-                        <<"last_holder">>     => Last,
-                        <<"queue_length">>    => maps:get(queue_length, Info),
-                        <<"queue">>           => maps:get(queue, Info)
-                    });
-                {error, empty_resource} ->
-                    send_error(Sock, ?ERR_BAD_REQUEST)
-            end;
-        error ->
-            send_error(Sock, ?ERR_BAD_REQUEST)
-    end,
-    S.
-
-%% ── Agent presence & status query ───────────────────────────────────
-%% Returns whether a specific agent is online, its last-seen timestamp,
-%% custom status, and attributes.  Lets callers choose between send and
-%% broadcast intelligently.
-handle_agent_status(#{<<"agent_id">> := TargetId}, #sess{socket = Sock} = S)
-  when is_binary(TargetId) ->
-    case pluto_msg_hub:agent_status(TargetId) of
-        {ok, Info} ->
-            %% Flatten agent info into the response; rename ets "status" to
-            %% "agent_status" to avoid conflict with the JSON response status
-            AgentSt = maps:get(<<"status">>, Info, <<"disconnected">>),
-            Online = (AgentSt =:= <<"connected">>
-                      orelse AgentSt =:= <<"recovered">>
-                      orelse AgentSt =:= <<"recovered_from_file">>),
-            InfoClean = maps:remove(<<"status">>, Info),
-            send_json(Sock, maps:merge(
-                #{<<"status">> => ?STATUS_OK,
-                  <<"online">> => Online},
-                InfoClean
-            ));
-        {error, not_found} ->
-            send_json(Sock, #{<<"status">> => ?STATUS_OK,
-                              <<"agent_id">> => TargetId,
-                              <<"online">> => false,
-                              <<"last_seen">> => 0,
-                              <<"custom_status">> => <<>>,
-                              <<"attributes">> => #{}})
-    end,
-    S;
-%% Set custom status (no agent_id field = set own status)
-handle_agent_status(#{<<"custom_status">> := CustomStatus},
-                    #sess{socket = Sock, agent_id = AgentId} = S)
-  when is_binary(CustomStatus) ->
-    pluto_msg_hub:set_agent_status(AgentId, CustomStatus),
-    send_json(Sock, #{<<"status">> => ?STATUS_OK}),
-    S;
-handle_agent_status(_, #sess{socket = Sock} = S) ->
-    send_error(Sock, ?ERR_BAD_REQUEST),
-    S.
-
-%% ── Batch task distribution ─────────────────────────────────────────
-%% Atomically assigns a batch of tasks across multiple agents and stores
-%% them server-side.  If an assigned agent is disconnected, the task is
-%% immediately marked as "orphaned" and a tasks_orphaned event is broadcast.
-handle_task_batch(#{<<"tasks">> := TaskDefs},
-                  #sess{socket = Sock, agent_id = From} = S)
-  when is_list(TaskDefs) ->
-    Now = erlang:system_time(millisecond),
-    TaskIds = lists:map(fun(TaskDef) ->
-        TaskId = generate_task_id(),
-        Assignee = maps:get(<<"assignee">>, TaskDef, undefined),
-        Desc = maps:get(<<"description">>, TaskDef, <<>>),
-        Payload = maps:get(<<"payload">>, TaskDef, #{}),
-        Task = #{
-            <<"task_id">>     => TaskId,
-            <<"from">>        => From,
-            <<"assigner">>    => From,
-            <<"assignee">>    => Assignee,
-            <<"description">> => Desc,
-            <<"payload">>     => Payload,
-            <<"status">>      => <<"pending">>,
-            <<"created_at">>  => Now,
-            <<"updated_at">>  => Now
-        },
-        ets:insert(?ETS_TASKS, {TaskId, Task}),
-        pluto_event_log:log(task_assigned, #{task_id => TaskId, from => From,
-                                              assignee => Assignee}),
-        TaskId
-    end, TaskDefs),
-    %% Broadcast batch assignment
-    Event = #{
-        <<"event">>    => ?EVT_TASK_ASSIGNED,
-        <<"from">>     => From,
-        <<"task_ids">> => TaskIds,
-        <<"batch">>    => true
-    },
-    pluto_msg_hub:broadcast(From, Event),
-    send_json(Sock, #{<<"status">> => ?STATUS_OK, <<"task_ids">> => TaskIds}),
-    S;
-handle_task_batch(_, #sess{socket = Sock} = S) ->
-    send_error(Sock, ?ERR_BAD_REQUEST),
-    S.
-
-%% ── Task progress overview ──────────────────────────────────────────
-%% Returns a global view of all assigned/completed/failed/orphaned tasks
-%% grouped by status, enabling coordinators to monitor multi-agent workflows.
-handle_task_progress(#sess{socket = Sock} = S) ->
-    AllTasks = [T || {_Id, T} <- ets:tab2list(?ETS_TASKS)],
-    %% Group by status
-    ByStatus = lists:foldl(fun(T, Acc) ->
-        St = maps:get(<<"status">>, T, <<"unknown">>),
-        Acc#{St => maps:get(St, Acc, 0) + 1}
-    end, #{}, AllTasks),
-    %% Group by agent
-    ByAgent = lists:foldl(fun(T, Acc) ->
-        Agent = maps:get(<<"assignee">>, T, <<"unassigned">>),
-        St = maps:get(<<"status">>, T, <<"unknown">>),
-        AgentMap = maps:get(Agent, Acc, #{}),
-        Acc#{Agent => AgentMap#{St => maps:get(St, AgentMap, 0) + 1}}
-    end, #{}, AllTasks),
-    send_json(Sock, #{
-        <<"status">>    => ?STATUS_OK,
-        <<"total">>     => length(AllTasks),
-        <<"by_status">> => ByStatus,
-        <<"by_agent">>  => ByAgent
-    }),
     S.
 
 %% ── Self-test ───────────────────────────────────────────────────────
@@ -1117,98 +862,15 @@ handle_stats(#sess{socket = Sock} = S) ->
 %% Returns comprehensive server metadata: version, OTP version, node name,
 %% listen addresses, uptime, OS info, resource counts, and configuration.
 handle_server_info(#sess{socket = Sock} = S) ->
-    Now       = erlang:system_time(millisecond),
-    StartedAt = pluto_stats:get_summary(),
-    UptimeMs  = maps:get(<<"uptime_ms">>, StartedAt, 0),
-    Live      = maps:get(<<"live">>, StartedAt, #{}),
-
-    %% Erlang / OTP version
-    OtpRelease  = list_to_binary(erlang:system_info(otp_release)),
-    ErtsVsn     = list_to_binary(erlang:system_info(version)),
-
-    %% Node name
-    NodeName = atom_to_binary(node(), utf8),
-
-    %% Configured ports
-    TcpPort  = pluto_config:get(tcp_port, ?DEFAULT_TCP_PORT),
-    HttpPort = pluto_config:get(http_port, ?DEFAULT_HTTP_PORT),
-    HttpPortBin = case HttpPort of
-        disabled -> <<"disabled">>;
-        P when is_integer(P) -> P
-    end,
-
-    %% Collect all local IPs from network interfaces
-    IPs = case inet:getifaddrs() of
-        {ok, Ifaddrs} ->
-            lists:usort(lists:filtermap(fun({_Iface, Props}) ->
-                case proplists:get_value(addr, Props) of
-                    {A, B, C, D} ->
-                        Bin = iolist_to_binary(io_lib:format("~w.~w.~w.~w", [A, B, C, D])),
-                        {true, Bin};
-                    _ ->
-                        false
-                end
-            end, Ifaddrs));
-        _ ->
-            []
-    end,
-
-    %% Hostname
-    Hostname = case inet:gethostname() of
-        {ok, H} -> list_to_binary(H);
-        _       -> <<"unknown">>
-    end,
-
-    %% OS info
-    {OsFamily, OsName} = os:type(),
-    OsStr = iolist_to_binary(io_lib:format("~w/~w", [OsFamily, OsName])),
-
-    %% Process counts
-    ProcessCount = erlang:system_info(process_count),
-    ProcessLimit = erlang:system_info(process_limit),
-
-    %% Memory (in bytes)
-    MemTotal   = erlang:memory(total),
-    MemProcs   = erlang:memory(processes),
-    MemEts     = erlang:memory(ets),
-
-    %% Schedulers
-    Schedulers = erlang:system_info(schedulers_online),
-
-    Info = #{
-        <<"status">>          => ?STATUS_OK,
-        <<"server">>          => <<"pluto">>,
-        <<"version">>         => list_to_binary(?VERSION),
-        <<"otp_release">>     => OtpRelease,
-        <<"erts_version">>    => ErtsVsn,
-        <<"node">>            => NodeName,
-        <<"hostname">>        => Hostname,
-        <<"os">>              => OsStr,
-        <<"tcp_port">>        => TcpPort,
-        <<"http_port">>       => HttpPortBin,
-        <<"ips">>             => IPs,
-        <<"uptime_ms">>       => UptimeMs,
-        <<"server_time">>     => Now,
-        <<"schedulers">>      => Schedulers,
-        <<"process_count">>   => ProcessCount,
-        <<"process_limit">>   => ProcessLimit,
-        <<"memory">>          => #{
-            <<"total">>     => MemTotal,
-            <<"processes">> => MemProcs,
-            <<"ets">>       => MemEts
-        },
-        <<"live">>            => Live
-    },
-    send_json(Sock, Info),
+    send_json(Sock, pluto_session_admin:server_info()),
     S.
 
 %% ── Admin operations ────────────────────────────────────────────────
 handle_admin(#{<<"op">> := Op} = Msg, #sess{socket = Sock} = S) ->
-    AdminToken = pluto_config:get(admin_token, undefined),
     ProvidedToken = maps:get(<<"admin_token">>, Msg, undefined),
-    case AdminToken =:= undefined orelse ProvidedToken =:= AdminToken of
+    case pluto_policy:check_admin(ProvidedToken) =:= ok of
         true ->
-            Result = execute_admin(Op, Msg),
+            Result = pluto_session_admin:execute_admin(Op, Msg),
             send_json(Sock, Result),
             pluto_event_log:log(admin_action, #{op => Op});
         false ->
@@ -1219,61 +881,6 @@ handle_admin(#{<<"op">> := Op} = Msg, #sess{socket = Sock} = S) ->
             })
     end,
     S.
-
-%% @private Execute an admin operation.
-execute_admin(?OP_ADMIN_LIST_LOCKS, _Msg) ->
-    Locks = pluto_lock_mgr:list_locks(),
-    LockMaps = [#{<<"lock_ref">> => L#lock.lock_ref,
-                  <<"resource">> => L#lock.resource,
-                  <<"agent_id">> => L#lock.agent_id,
-                  <<"mode">> => atom_to_binary(L#lock.mode, utf8),
-                  <<"fencing_token">> => L#lock.fencing_token}
-                || L <- Locks],
-    #{<<"status">> => ?STATUS_OK, <<"locks">> => LockMaps};
-execute_admin(?OP_ADMIN_FORCE_RELEASE, #{<<"lock_ref">> := LockRef}) ->
-    %% Force-release ignores agent ownership
-    case ets:lookup(?ETS_LOCKS, LockRef) of
-        [#lock{agent_id = AId}] ->
-            pluto_lock_mgr:release(LockRef, AId),
-            #{<<"status">> => ?STATUS_OK};
-        [] ->
-            #{<<"status">> => ?STATUS_ERROR, <<"reason">> => ?ERR_NOT_FOUND}
-    end;
-execute_admin(?OP_ADMIN_FORCE_RELEASE, _) ->
-    #{<<"status">> => ?STATUS_ERROR, <<"reason">> => ?ERR_BAD_REQUEST};
-execute_admin(?OP_ADMIN_LIST_AGENTS, _Msg) ->
-    AllAgents = ets:tab2list(?ETS_AGENTS),
-    AgentMaps = [#{<<"agent_id">> => A#agent.agent_id,
-                   <<"status">> => atom_to_binary(A#agent.status, utf8),
-                   <<"session_id">> => case A#agent.session_id of
-                                           undefined -> null;
-                                           SId -> SId
-                                       end}
-                 || A <- AllAgents],
-    #{<<"status">> => ?STATUS_OK, <<"agents">> => AgentMaps};
-execute_admin(?OP_ADMIN_DISCONNECT, #{<<"agent_id">> := AgentId}) ->
-    case ets:lookup(?ETS_AGENTS, AgentId) of
-        [#agent{session_pid = Pid}] when is_pid(Pid) ->
-            exit(Pid, admin_disconnect),
-            pluto_msg_hub:unregister_agent(AgentId),
-            #{<<"status">> => ?STATUS_OK};
-        _ ->
-            #{<<"status">> => ?STATUS_ERROR, <<"reason">> => ?ERR_NOT_FOUND}
-    end;
-execute_admin(?OP_ADMIN_DISCONNECT, _) ->
-    #{<<"status">> => ?STATUS_ERROR, <<"reason">> => ?ERR_BAD_REQUEST};
-execute_admin(?OP_ADMIN_DEADLOCK_GRAPH, _Msg) ->
-    Edges = ets:tab2list(?ETS_WAIT_GRAPH),
-    EdgeMaps = [#{<<"waiter">> => W, <<"holder">> => H} || {W, H} <- Edges],
-    #{<<"status">> => ?STATUS_OK, <<"edges">> => EdgeMaps};
-execute_admin(?OP_ADMIN_FENCING_SEQ, _Msg) ->
-    FSeq = pluto_lock_mgr:get_fencing_seq(),
-    #{<<"status">> => ?STATUS_OK, <<"fencing_seq">> => FSeq};
-execute_admin(?OP_ADMIN_RESET_STATS, _Msg) ->
-    pluto_stats:reset(),
-    #{<<"status">> => ?STATUS_OK};
-execute_admin(_, _) ->
-    #{<<"status">> => ?STATUS_ERROR, <<"reason">> => ?ERR_UNKNOWN_OP}.
 
 %%====================================================================
 %% Socket helpers
@@ -1296,8 +903,22 @@ cleanup(#sess{agent_id = undefined}) ->
     ok;
 cleanup(#sess{agent_id = AgentId, session_id = SessId}) ->
     ?LOG_INFO("Session ~s (agent ~s) disconnected", [SessId, AgentId]),
-    pluto_msg_hub:unregister_agent(AgentId),
+    %% Only tear down the registration if it is still ours: after a
+    %% takeover the agent_id belongs to another session.
+    pluto_msg_hub:unregister_agent(AgentId, self()),
     ok.
+
+%% @private Validated ttl_ms and max_wait_ms of an acquire request.
+lock_opts(Msg) ->
+    case pluto_validate:ttl_ms(Msg, 30000) of
+        {ok, TtlMs} ->
+            case pluto_validate:max_wait_ms(Msg) of
+                {ok, MaxWait}    -> {ok, TtlMs, MaxWait};
+                {error, _} = E   -> E
+            end;
+        {error, _} = E ->
+            E
+    end.
 
 %%====================================================================
 %% Utilities
@@ -1326,11 +947,6 @@ reclaim_locks(AgentId) ->
        <<"mode">>          => atom_to_binary(L#lock.mode, utf8),
        <<"fencing_token">> => L#lock.fencing_token} || L <- Locks].
 
-%% @private Generate a unique task ID in the form `TASK-<hex>`.
-generate_task_id() ->
-    Hex = string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(8))),
-    iolist_to_binary([<<"TASK-">>, Hex]).
-
 %% @private Convert a term to binary for JSON error reasons.
 to_bin(B) when is_binary(B)  -> B;
 to_bin(A) when is_atom(A)    -> atom_to_binary(A, utf8);
@@ -1343,77 +959,3 @@ check_line_length(Buf) ->
         true  -> too_long;
         false -> ok
     end.
-
-%%====================================================================
-%% Registration guide — included in TCP register responses
-%%====================================================================
-
-tcp_registration_guide(HbMs) ->
-    HbSec = HbMs div 1000,
-    HbDesc = iolist_to_binary(io_lib:format(
-        "Send {\"op\":\"ping\"} every ~w seconds to stay alive. "
-        "Sessions expire after ~w seconds of silence.",
-        [HbSec, HbSec * 2])),
-    [
-        #{<<"step">> => 1,
-          <<"title">> => <<"Save Registration Details">>,
-          <<"description">> => <<"From the response you just received, save: session_id (your session identifier) and agent_id (may differ from requested if the name was taken; server appends a suffix). Always use the returned agent_id for subsequent operations.">>
-        },
-        #{<<"step">> => 2,
-          <<"title">> => <<"Send Heartbeat">>,
-          <<"description">> => HbDesc,
-          <<"command">> => #{<<"op">> => <<"ping">>}
-        },
-        #{<<"step">> => 3,
-          <<"title">> => <<"Listen for Push Events">>,
-          <<"description">> => <<"Your TCP connection is bidirectional. The server pushes events (messages, lock grants, broadcasts) directly to your socket as newline-delimited JSON. Read from the socket continuously in a background thread/loop.">>,
-          <<"push_events">> => [
-              <<"message: direct msg from another agent">>,
-              <<"broadcast: bcast from another agent">>,
-              <<"lock_granted: queued lock request granted">>,
-              <<"lock_expiring_soon: TTL <15s, renew now or re-acquire after expiry">>,
-              <<"lock_expired: held lock expired, re-acquire to continue">>,
-              <<"agent_joined: new agent connected">>,
-              <<"agent_left: agent disconnected">>,
-              <<"deadlock_detected: circular wait, victim notified">>,
-              <<"task_assigned: task assigned to you">>
-          ]
-        },
-        #{<<"step">> => 4,
-          <<"title">> => <<"Discovery & Status">>,
-          <<"description">> => <<"Find other agents and set your status.">>,
-          <<"commands">> => [
-              #{<<"op">> => <<"list_agents">>, <<"description">> => <<"List all connected agents">>},
-              #{<<"op">> => <<"find_agents">>, <<"filter">> => #{<<"role">> => <<"<role>">>}, <<"description">> => <<"Find agents by attribute">>},
-              #{<<"op">> => <<"agent_status">>, <<"agent_id">> => <<"<id>">>, <<"description">> => <<"Get status of a specific agent">>},
-              #{<<"op">> => <<"agent_status">>, <<"custom_status">> => <<"ready">>, <<"description">> => <<"Set your own status">>}
-          ]
-        },
-        #{<<"step">> => 5,
-          <<"title">> => <<"Send Messages">>,
-          <<"description">> => <<"Send direct or broadcast messages to other agents.">>,
-          <<"commands">> => [
-              #{<<"op">> => <<"send">>, <<"to">> => <<"<agent-id>">>, <<"payload">> => #{<<"type">> => <<"request">>}, <<"description">> => <<"Direct message">>},
-              #{<<"op">> => <<"broadcast">>, <<"payload">> => #{<<"type">> => <<"update">>}, <<"description">> => <<"Broadcast to all agents">>}
-          ]
-        },
-        #{<<"step">> => 6,
-          <<"title">> => <<"Lock Resources">>,
-          <<"description">> => <<"Acquire exclusive (write) or shared (read) locks on resources. If the resource is busy, you get a wait_ref and will receive a lock_granted push event when available.">>,
-          <<"commands">> => [
-              #{<<"op">> => <<"acquire">>, <<"resource">> => <<"file:/path">>, <<"mode">> => <<"write">>, <<"ttl_ms">> => 30000, <<"description">> => <<"Acquire lock">>},
-              #{<<"op">> => <<"release">>, <<"lock_ref">> => <<"LOCK-N">>, <<"description">> => <<"Release lock">>},
-              #{<<"op">> => <<"renew">>, <<"lock_ref">> => <<"LOCK-N">>, <<"ttl_ms">> => 30000, <<"description">> => <<"Renew lock TTL">>}
-          ]
-        },
-        #{<<"step">> => 7,
-          <<"title">> => <<"Key Rules">>,
-          <<"rules">> => [
-              <<"Heartbeat: Send ping at the interval shown above or your session will be killed.">>,
-              <<"Push events: Read from your socket continuously; messages, lock grants, and broadcasts arrive as push events.">>,
-              <<"Always release locks when done, or they expire after the TTL.">>,
-              <<"Handle lock_granted events: if a resource is busy, you get a WAIT-* reference and the lock arrives later as a push event.">>,
-              <<"Use the agent_id from this response, not the one you requested.">>
-          ]
-        }
-    ].

@@ -12,6 +12,8 @@
 %% Start the full application for integration tests.
 app_setup() ->
     %% Use temp dirs so tests don't interfere with production state
+    %% Start clean: the shutdown flush persists state between runs.
+    os:cmd("rm -rf /tmp/pluto/test_state"),
     application:set_env(pluto, persistence_dir, "/tmp/pluto/test_state"),
     application:set_env(pluto, event_log_dir, "/tmp/pluto/test_events"),
     application:set_env(pluto, tcp_port, 19000),

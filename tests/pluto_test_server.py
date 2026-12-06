@@ -29,7 +29,7 @@ _CONFIG_PATH = os.path.join(_PROJECT, "config", "pluto_config.json")
 
 def _read_config_ports():
     """Return (host, tcp_port, http_port) from pluto_config.json with defaults."""
-    host, tcp_port, http_port = "127.0.0.1", 9200, 9201
+    host, tcp_port, http_port = "127.0.0.1", 9200, 9202
     try:
         with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f).get("pluto_server", {})
@@ -42,6 +42,11 @@ def _read_config_ports():
 
 
 PLUTO_HOST, PLUTO_PORT, PLUTO_HTTP_PORT = _read_config_ports()
+# conftest.py exports the private live-test server's address; prefer it so
+# tests never reach a server running on the configured ports.
+PLUTO_HOST = os.environ.get("PLUTO_HOST", PLUTO_HOST)
+PLUTO_PORT = int(os.environ.get("PLUTO_PORT", PLUTO_PORT))
+PLUTO_HTTP_PORT = int(os.environ.get("PLUTO_HTTP_PORT", PLUTO_HTTP_PORT))
 
 
 def _tcp_reachable(host=PLUTO_HOST, port=PLUTO_PORT, timeout=2):

@@ -8,20 +8,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Everything goes to stderr: --export may be writing an archive to stdout.
+PLUTO_LOG_TAG="smarttasks"
+PLUTO_LOG_FD=2
+# shellcheck source=src_sh/pluto_common.sh
+. "${SCRIPT_DIR}/src_sh/pluto_common.sh"
+
 ENTRY="${SCRIPT_DIR}/src_py/agent_smart_tasks/smart_tasks.py"
 MCP_CONFIG_TOOL="${SCRIPT_DIR}/src_py/agent_smart_tasks/mcp_config.py"
 PLUTO_ENTRY="${SCRIPT_DIR}/src_py/agent_mcp_friend/pluto_mcp_friend.py"
-REQUIREMENTS="${SCRIPT_DIR}/requirements.txt"
-CONFIG_FILE="${SCRIPT_DIR}/config/pluto_config.json"
-VENV_DIR="${PLUTO_VENV:-/tmp/pluto/.venv}"
-PY="${VENV_DIR}/bin/python"
-MCP_DIR="${PLUTO_STATE_DIR:-/tmp/pluto}/mcp"
-VERSION="$(head -1 "${SCRIPT_DIR}/VERSION.md" | tr -d '[:space:]')"
-
-# Everything goes to stderr: --export may be writing an archive to stdout.
-info() { printf '\033[0;36m[smarttasks]\033[0m %s\n' "$*" >&2; }
-warn() { printf '\033[0;33m[smarttasks]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[0;31m[smarttasks]\033[0m %s\n' "$*" >&2; exit 1; }
+PY="${PLUTO_VENV}/bin/python"
+VERSION="${PLUTO_VERSION}"
+pluto_load_config
 
 usage() {
     cat <<EOF
@@ -60,38 +58,13 @@ Move a job to another machine:
 EOF
 }
 
-ensure_venv() {
-    if [[ -e "${VENV_DIR}" ]] && ! "${PY}" -c \
-        'import sys; sys.exit(sys.prefix == sys.base_prefix)' 2>/dev/null; then
-        die "The venv at ${VENV_DIR} is broken. Remove it and run this again."
-    fi
-    if [[ ! -e "${VENV_DIR}" ]]; then
-        info "Creating Python venv at ${VENV_DIR} ..."
-        mkdir -p "$(dirname "${VENV_DIR}")"
-        python3 -m venv "${VENV_DIR}" >&2 || die "python3 -m venv failed."
-    fi
-    local marker="${VENV_DIR}/.requirements-installed"
-    if [[ ! -f "${marker}" || "${REQUIREMENTS}" -nt "${marker}" ]]; then
-        info "Installing Python dependencies ..."
-        "${PY}" -m pip install -q -r "${REQUIREMENTS}" >&2 || die "pip install failed."
-        date > "${marker}"
-    fi
-}
-
-config_value() {
-    python3 - "${CONFIG_FILE}" "$1" "$2" <<'PYEOF'
-import json, sys
-try:
-    print(json.load(open(sys.argv[1]))["pluto_server"][sys.argv[2]])
-except Exception:
-    print(sys.argv[3])
-PYEOF
-}
-
-health() { curl -fsS --max-time 2 "http://${host}:${port}/health" 2>/dev/null; }
+health() { pluto_health "${host}" "${port}"; }
 
 ensure_server() {
     if ! health >/dev/null; then
+        # PlutoServer.sh starts on the configured host/ports only.
+        [[ "${host}" == "${PLUTO_CFG_HOST}" && "${port}" == "${PLUTO_CFG_HTTP_PORT}" ]] \
+            || die "No Pluto server at ${host}:${port}, and that is not the configured ${PLUTO_CFG_HOST}:${PLUTO_CFG_HTTP_PORT} this script could start."
         info "Pluto is not running at ${host}:${port}; starting it ..."
         "${SCRIPT_DIR}/PlutoServer.sh" --daemon >&2 || die "Could not start Pluto."
         sleep 1
@@ -99,27 +72,21 @@ ensure_server() {
     fi
     # Never restart a server that other agents may be using.
     health | grep -q '"smarttasks"' || die \
-        "The Pluto server at ${host}:${port} is too old for SmartTasks. Restart it: ./PlutoServer.sh --kill && ./PlutoServer.sh --daemon"
+        "The Pluto server at ${host}:${port} is too old for SmartTasks. Restart it on the current version once no agents depend on it."
 }
 
-agent_id_taken() {
-    curl -fsS --max-time 2 "http://${host}:${port}/agents" 2>/dev/null \
-        | python3 -c 'import json,sys
-sys.exit(0 if sys.argv[1] in json.load(sys.stdin).get("agents", []) else 1)' "$1"
-}
+agent_id_taken() { pluto_agent_id_taken "${host}" "${port}" "$1"; }
 
 write_config() {
     local safe target
-    safe=$(printf '%s' "${agent_id}" | tr -c 'A-Za-z0-9._-' '_')
-    target="${MCP_DIR}/${safe}.smarttasks.json"
+    safe=$(pluto_safe_name "${agent_id}")
+    target="${PLUTO_MCP_DIR}/${safe}.smarttasks.json"
     local extra=()
     ${with_pluto} && extra=(--pluto-entry "${PLUTO_ENTRY}")
     python3 "${MCP_CONFIG_TOOL}" --out "${target}" --python "${PY}" \
         --entry "${ENTRY}" --agent-id "${agent_id}" --host "${host}" \
         --port "${port}" --framework "${framework}" ${extra[@]+"${extra[@]}"}
 }
-
-need() { [[ $# -ge 2 ]] || die "$1 needs a value."; }
 
 agent_id="" framework="" host="" port="" mode="" with_pluto=false
 no_launch=false allow_rename=false
@@ -132,31 +99,33 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --wizard)   shift ;;
         --url)      mode=user; user_args+=("$1"); shift ;;
-        --url-duration) need "$@"; mode=user; user_args+=(--url "$1" "$2"); shift 2 ;;
+        --url-duration) need_arg "$@"; mode=user; user_args+=(--url "$1" "$2"); shift 2 ;;
         --url-revoke)
             mode=user; user_args+=("$1"); shift
             if [[ $# -gt 0 && "$1" != -* ]]; then user_args+=("$1"); shift; fi ;;
         --help|-h)  usage; exit 0 ;;
         --version)  echo "PlutoSmartTasks ${VERSION}"; exit 0 ;;
-        --agent-id) need "$@"; agent_id="$2"; shift 2 ;;
-        --framework) need "$@"; framework="$2"; shift 2 ;;
-        --host)     need "$@"; host="$2"; shift 2 ;;
-        --http-port) need "$@"; port="$2"; shift 2 ;;
+        --agent-id) need_arg "$@"; agent_id="$2"; shift 2 ;;
+        --framework) need_arg "$@"; framework="$2"; shift 2 ;;
+        --host)     need_arg "$@"; host="$2"; shift 2 ;;
+        --http-port) need_arg "$@"; port="$2"; shift 2 ;;
         --with-pluto) with_pluto=true; shift ;;
         --no-launch) no_launch=true; shift ;;
         --allow-rename) allow_rename=true; shift ;;
         --manage|--history|--stats|--prune) mode=user; user_args+=("$1"); shift ;;
-        --export|--import) need "$@"; mode=user; user_args+=("$1" "$2"); shift 2 ;;
+        --export|--import) need_arg "$@"; mode=user; user_args+=("$1" "$2"); shift 2 ;;
         -o|--output|--agent|--state|--since|--older-than)
-            need "$@"; user_args+=("$1" "$2"); shift 2 ;;
+            need_arg "$@"; user_args+=("$1" "$2"); shift 2 ;;
         --json|--yes) user_args+=("$1"); shift ;;
         --) shift; cli_args=("$@"); break ;;
         *)  usage >&2; die "Unknown option: $1" ;;
     esac
 done
 
-[[ -n "${host}" ]] || host="${PLUTO_HOST:-$(config_value host_ip 127.0.0.1)}"
-[[ -n "${port}" ]] || port="${PLUTO_HTTP_PORT:-$(config_value host_http_port 9201)}"
+[[ -n "${host}" ]] || host="${PLUTO_HOST:-${PLUTO_CFG_HOST}}"
+[[ -n "${port}" ]] || port="${PLUTO_HTTP_PORT:-${PLUTO_CFG_HTTP_PORT}}"
+require_port --http-port "${port}"
+[[ -z "${agent_id}" ]] || require_agent_id --agent-id "${agent_id}"
 
 if [[ "${mode}" == "user" ]]; then
     ensure_server
@@ -168,7 +137,7 @@ fi
 if [[ -z "${agent_id}" ]]; then
     [[ -t 0 ]] || { usage >&2; die "--agent-id is required without a terminal."; }
     info "PlutoSmartTasks ${VERSION} — by using Pluto you accept CONSENT.md."
-    while [[ -z "${agent_id}" ]]; do read -rp "  Agent ID: " agent_id; done
+    while ! valid_agent_id "${agent_id}"; do read -rp "  Agent ID (A-Z a-z 0-9 . _ - / : @): " agent_id; done
     if [[ -z "${framework}" ]]; then
         read -rp "  Agent CLI (claude/copilot) [claude]: " framework
     fi

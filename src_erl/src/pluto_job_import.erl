@@ -9,7 +9,8 @@
 
 -include("pluto.hrl").
 
--export([export/2, unpack/2, adopt/3, prune/2, sweep/0]).
+-export([export/2, unpack/2, adopt/3, adopt_plan/1, adopt_merge/2, adopt_finish/5,
+         prune/2, sweep/0]).
 
 -import(pluto_job_store, [opt/3, now_ms/0]).
 
@@ -80,20 +81,58 @@ helper(Args) ->
 %%   longer, imported  replace; notes made here were merged into staging
 %%   longer, ours      refuse: the original is on this host
 %%   anything else     refuse
+%%
+%% The manager splits this in three so the (slow) merge helper runs in
+%% another process: adopt_plan/1 and adopt_finish/5 in the manager,
+%% adopt_merge/2 in a worker. adopt/3 does all three in the caller.
 -spec adopt(file:filename(), agent_id(), binary()) ->
     {ok, job_id(), binary()} | {error, binary()}.
 adopt(Staging, Agent, User) ->
+    case adopt_plan(Staging) of
+        fresh = Plan -> adopt_finish(Staging, Agent, User, Plan, none);
+        {merge, Dir} = Plan ->
+            adopt_finish(Staging, Agent, User, Plan, adopt_merge(Dir, Staging));
+        E -> E
+    end.
+
+%% @doc What adopting the staged package needs: `fresh' (install) or a
+%% merge with the job directory that is already here.
+-spec adopt_plan(file:filename()) -> fresh | {merge, file:filename()} | {error, binary()}.
+adopt_plan(Staging) ->
+    {ok, #{<<"id">> := Id}} =
+        pluto_job_store:read_json(filename:join(Staging, ?JOB_FILE_PACKAGE)),
+    case pluto_job_registry:pkg(Id) of
+        {error, ?ERR_UNKNOWN_JOB} -> fresh;
+        {ok, _}                   -> {merge, pluto_job_store:dir(Id)};
+        E                         -> E
+    end.
+
+%% @doc The merge helper (up to ?JOB_PACKAGE_MS). Safe outside the manager.
+-spec adopt_merge(file:filename(), file:filename()) -> {ok, map()} | {error, binary()}.
+adopt_merge(Dir, Staging) ->
+    helper(["merge", Dir, Staging]).
+
+%% @doc Manager only. Install or replace, re-checking what may have
+%% changed while the merge ran.
+-spec adopt_finish(file:filename(), agent_id(), binary(),
+                   fresh | {merge, file:filename()}, term()) ->
+    {ok, job_id(), binary()} | {error, binary()}.
+adopt_finish(Staging, Agent, User, Plan, Merged) ->
     {ok, #{<<"id">> := Id} = New} =
         pluto_job_store:read_json(filename:join(Staging, ?JOB_FILE_PACKAGE)),
     Dir = pluto_job_store:dir(Id),
-    case pluto_job_registry:pkg(Id) of
-        {error, ?ERR_UNKNOWN_JOB} ->
+    case {pluto_job_registry:pkg(Id), Plan} of
+        {{error, ?ERR_UNKNOWN_JOB}, fresh} ->
             case filelib:is_file(Dir) of
                 true  -> {error, <<"job_directory_already_exists">>};
                 false -> install(Staging, Dir, New, Agent, User), {ok, Id, <<"imported">>}
             end;
-        {ok, Old} ->
-            case helper(["merge", Dir, Staging]) of
+        {{error, ?ERR_UNKNOWN_JOB}, _} ->
+            {error, <<"job_changed_during_import_try_again">>};
+        {{ok, _}, fresh} ->
+            {error, <<"job_changed_during_import_try_again">>};
+        {{ok, Old}, {merge, _}} ->
+            case Merged of
                 {ok, #{<<"result">> := <<"extends">>}} ->
                     case is_ours(Old) of
                         true -> {error, <<"this_host_originated_the_job">>};
@@ -105,7 +144,7 @@ adopt(Staging, Agent, User) ->
                 {ok, #{<<"result">> := Same}}           -> {ok, Id, Same};
                 E -> E
             end;
-        E -> E
+        {E, _} -> E
     end.
 
 is_ours(P) ->
@@ -153,6 +192,20 @@ replace(Staging, Dir, New, Owner, User) ->
     _ = file:del_dir_r(Old),
     ok.
 
+%% @private Take a directory out of jobs/ at once (a rename) and delete
+%% it in the background: the logs of a big job take long to remove. A
+%% crash midway leaves it in staging/, which sweep/0 empties at start.
+trash(Dir) ->
+    Trash = staging(),
+    case file:rename(Dir, Trash) of
+        ok ->
+            _ = spawn(fun() -> file:del_dir_r(Trash) end),
+            ok;
+        {error, _} ->
+            _ = file:del_dir_r(Dir),
+            ok
+    end.
+
 %% @doc Manager only. Delete finished jobs that ended before BeforeMs.
 -spec prune(integer(), boolean()) -> [job_id()].
 prune(BeforeMs, Dry) ->
@@ -163,7 +216,7 @@ prune(BeforeMs, Dry) ->
                           pluto_job_notice:history(<<"pruned">>, P,
                               #{<<"state">> => maps:get(<<"state">>,
                                                         pluto_job_registry:state(P))}),
-                          _ = file:del_dir_r(pluto_job_store:dir(Id)),
+                          trash(pluto_job_store:dir(Id)),
                           pluto_job_registry:forget(Id);
                      (_) -> ok
                   end, Old),

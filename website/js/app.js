@@ -88,7 +88,7 @@
       var small = n.querySelector('small'), suffix = small ? small.outerHTML : '';
       var t0 = performance.now(), dur = reduce ? 0 : 1300;
       (function step(now) {
-        var t = dur ? Math.min(1, (now - t0) / dur) : 1, e = 1 - Math.pow(1 - t, 3);
+        var t = dur ? Math.max(0, Math.min(1, (now - t0) / dur)) : 1, e = 1 - Math.pow(1 - t, 3);
         n.innerHTML = pre + (target * e).toFixed(dec) + suffix;
         if (t < 1) requestAnimationFrame(step);
       })(t0);

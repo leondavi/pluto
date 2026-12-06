@@ -5,7 +5,6 @@ terminal.  Handles non-blocking reads/writes, focus-event interception
 (for Ink-based TUIs), and deterministic inject-with-echo-confirmation.
 """
 
-import errno
 import fcntl
 import logging
 import os
@@ -13,7 +12,9 @@ import pty
 import re
 import select
 import signal
+import sys
 import termios
+import threading
 import time
 import tty
 
@@ -50,9 +51,26 @@ class TerminalProxy:
 
     Subclasses can override :meth:`on_agent_output` to inspect every chunk
     the agent writes to its stdout/stderr.
+
+    Threading: background threads (injectors, the Pluto poller) only append
+    to ``_ibuf`` via :meth:`_enqueue` under ``_io_lock``; the copy loop is
+    the only writer to the PTY and to the terminal. Status lines from other
+    threads go through :meth:`write_status`, which the copy loop emits
+    between agent output chunks, so they never land inside an escape
+    sequence the TUI is drawing. Whole inject+submit sequences hold
+    ``_inject_lock`` so two injectors cannot interleave their text.
     """
 
     _HIGH_WATER = 4096
+    #: Hold status lines until agent output has paused this long ...
+    _STATUS_QUIET_S = 0.05
+    #: ... but never longer than this.
+    _STATUS_MAX_DELAY_S = 1.0
+
+    _ALT_SCREEN_ON = (b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h")
+    _ALT_SCREEN_OFF = (b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l")
+    _CURSOR_HIDE = b"\x1b[?25l"
+    _CURSOR_SHOW = b"\x1b[?25h"
 
     def __init__(self, cmd: list[str]):
         self.cmd = cmd
@@ -63,6 +81,12 @@ class TerminalProxy:
 
         self._ibuf = b""
         self._obuf = b""
+        self._io_lock = threading.Lock()
+        self._inject_lock = threading.RLock()
+        self._status_buf = b""
+        self._status_since = 0.0
+        self._last_agent_output = 0.0
+        self._loop_active = False
 
         self._echo_buf: bytes = b""
         self._echo_total: int = 0
@@ -70,6 +94,8 @@ class TerminalProxy:
 
         self._focus_tracking_active = False
         self._bracketed_paste_active = False
+        self._alt_screen_active = False
+        self._cursor_hidden = False
 
     # ── Child lifecycle ───────────────────────────────────────────────────
 
@@ -159,7 +185,26 @@ class TerminalProxy:
             self._old_tty_attrs = None
 
     def restore_terminal(self) -> None:
-        """Restore the terminal to its state before :meth:`enter_raw_mode`."""
+        """Restore the terminal to its state before :meth:`enter_raw_mode`.
+
+        Also undoes modes the child may have left on when it died: the
+        alternate screen, bracketed paste and a hidden cursor.
+        """
+        seq = b""
+        if self._bracketed_paste_active:
+            seq += BRACKETED_PASTE_DISABLE
+            self._bracketed_paste_active = False
+        if self._alt_screen_active:
+            seq += b"\x1b[?1049l"
+            self._alt_screen_active = False
+        if self._cursor_hidden:
+            seq += self._CURSOR_SHOW
+            self._cursor_hidden = False
+        if seq:
+            try:
+                os.write(STDOUT_FILENO, seq)
+            except OSError:
+                pass
         if self._old_tty_attrs is not None:
             try:
                 termios.tcsetattr(STDIN_FILENO, termios.TCSAFLUSH,
@@ -184,7 +229,7 @@ class TerminalProxy:
             data = data.replace(FOCUS_TRACKING_ENABLE, b"")
             if not self._focus_tracking_active:
                 self._focus_tracking_active = True
-                self._ibuf += FOCUS_IN_EVENT
+                self._enqueue(FOCUS_IN_EVENT)
                 logger.debug("Intercepted focus-tracking enable; "
                              "sent focus-in to child")
         if FOCUS_TRACKING_DISABLE in data:
@@ -196,6 +241,17 @@ class TerminalProxy:
         if BRACKETED_PASTE_DISABLE in data:
             self._bracketed_paste_active = False
             logger.debug("Bracketed paste mode disabled by agent")
+        if b"\x1b[?" in data:
+            for on in self._ALT_SCREEN_ON:
+                if on in data:
+                    self._alt_screen_active = True
+            for off in self._ALT_SCREEN_OFF:
+                if off in data and data.rfind(off) > max(
+                        data.rfind(o) for o in self._ALT_SCREEN_ON):
+                    self._alt_screen_active = False
+            hide, show = data.rfind(self._CURSOR_HIDE), data.rfind(self._CURSOR_SHOW)
+            if hide != show:
+                self._cursor_hidden = hide > show
         return data
 
     def _filter_stdin(self, data: bytes) -> bytes:
@@ -204,6 +260,58 @@ class TerminalProxy:
             data = data.replace(FOCUS_OUT_EVENT, b"")
             logger.debug("Filtered focus-out event from stdin")
         return data
+
+    # ── Thread-safe input queue / status output ──────────────────────────
+
+    def _enqueue(self, data: bytes) -> None:
+        """Append *data* to the bytes bound for the agent (any thread)."""
+        with self._io_lock:
+            self._ibuf += data
+
+    def _ibuf_pending(self) -> bool:
+        with self._io_lock:
+            return bool(self._ibuf)
+
+    def _wait_ibuf_drained(self, deadline: float, poll: float = 0.02) -> bool:
+        while self._ibuf_pending():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(poll)
+        return True
+
+    def write_status(self, text: str) -> None:
+        """Show a wrapper status line without corrupting the agent's TUI.
+
+        While the copy loop runs, the line is queued and written by the
+        loop between agent output chunks; otherwise it goes straight to
+        stderr. *text* should already include its ``\\r\\n`` framing.
+        """
+        data = text.encode("utf-8", "replace")
+        with self._io_lock:
+            if self._loop_active:
+                if not self._status_buf:
+                    self._status_since = time.monotonic()
+                self._status_buf += data
+                return
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _take_status(self, now: float) -> bytes:
+        """Return queued status bytes if now is a safe moment to print them."""
+        with self._io_lock:
+            if not self._status_buf or self._obuf:
+                return b""
+            quiet = now - self._last_agent_output >= self._STATUS_QUIET_S
+            overdue = now - self._status_since >= self._STATUS_MAX_DELAY_S
+            if not (quiet or overdue):
+                return b""
+            data, self._status_buf = self._status_buf, b""
+            return data
+
+    # ── Main I/O loop ─────────────────────────────────────────────────────
 
     def copy_loop(self, timeout: float = 0.5) -> None:
         """Non-blocking copy loop (mirrors :func:`pty._copy`)."""
@@ -214,13 +322,18 @@ class TerminalProxy:
 
         stdin_open = master_fd != STDIN_FILENO
         stdout_open = master_fd != STDOUT_FILENO
+        with self._io_lock:
+            self._loop_active = True
 
         try:
             while self._running:
                 rfds: list[int] = []
                 wfds: list[int] = []
+                with self._io_lock:
+                    ibuf_len = len(self._ibuf)
+                    status_waiting = bool(self._status_buf)
 
-                if stdin_open and len(self._ibuf) < self._HIGH_WATER:
+                if stdin_open and ibuf_len < self._HIGH_WATER:
                     rfds.append(STDIN_FILENO)
 
                 if stdout_open and len(self._obuf) < self._HIGH_WATER:
@@ -229,11 +342,12 @@ class TerminalProxy:
                 if stdout_open and self._obuf:
                     wfds.append(STDOUT_FILENO)
 
-                if self._ibuf:
+                if ibuf_len:
                     wfds.append(master_fd)
 
+                wait = min(timeout, self._STATUS_QUIET_S) if status_waiting else timeout
                 try:
-                    rfds, wfds, _ = select.select(rfds, wfds, [], timeout)
+                    rfds, wfds, _ = select.select(rfds, wfds, [], wait)
                 except (OSError, ValueError):
                     break
 
@@ -251,15 +365,19 @@ class TerminalProxy:
                         data = b""
                     if not data:
                         break
+                    self._last_agent_output = time.monotonic()
                     data = self._filter_agent_output(data)
                     self._obuf += data
                     self._record_echo(data)
                     self.on_agent_output(data)
 
                 if master_fd in wfds:
+                    with self._io_lock:
+                        pending = self._ibuf
                     try:
-                        n = os.write(master_fd, self._ibuf)
-                        self._ibuf = self._ibuf[n:]
+                        n = os.write(master_fd, pending)
+                        with self._io_lock:
+                            self._ibuf = self._ibuf[n:]
                     except OSError:
                         pass
 
@@ -273,13 +391,29 @@ class TerminalProxy:
                     else:
                         data = self._filter_stdin(data)
                         if data:
-                            self._ibuf += data
+                            self._enqueue(data)
                             self.on_user_input(data)
+
+                if stdout_open and status_waiting:
+                    status = self._take_status(time.monotonic())
+                    if status:
+                        try:
+                            os.write(STDOUT_FILENO, status)
+                        except OSError:
+                            pass
 
                 if not rfds and not wfds:
                     self.on_idle()
 
         finally:
+            with self._io_lock:
+                self._loop_active = False
+                leftover, self._status_buf = self._status_buf, b""
+            if leftover:
+                try:
+                    os.write(STDOUT_FILENO, leftover)
+                except OSError:
+                    pass
             os.set_blocking(master_fd, True)
 
     def stop(self) -> None:
@@ -288,7 +422,15 @@ class TerminalProxy:
 
     def inject_input(self, text: str) -> None:
         """Enqueue *text* to be written to the agent's stdin."""
-        self._ibuf += text.encode("utf-8")
+        self._enqueue(text.encode("utf-8"))
+
+    def clear_input_line(self) -> None:
+        """Send Ctrl-U: discard whatever sits in the agent's input line.
+
+        Used before re-typing an injection whose echo was not seen, so a
+        retry never leaves two copies of the text in the input box.
+        """
+        self._enqueue(b"\x15")
 
     # ── Echo-detection helpers ─────────────────────────────────────────────
 
@@ -318,6 +460,12 @@ class TerminalProxy:
         text = strip_ansi(text)
         return "".join(text.split()).encode("utf-8")
 
+    @staticmethod
+    def _sentinel_for(flat_text: str) -> bytes:
+        """Last 32 visible characters of *flat_text* (any script), no spaces."""
+        visible = "".join(c for c in flat_text if c.isprintable() and not c.isspace())
+        return visible[-32:].encode("utf-8")
+
     def inject_and_submit_when_echoed(
         self,
         text: str,
@@ -330,63 +478,57 @@ class TerminalProxy:
 
         See :mod:`pluto_agent_friend` module docstring for the rationale
         (avoids the race where Enter arrives before an Ink TUI's React
-        reconciler has committed pasted text to its input state).
+        reconciler has committed pasted text to its input state). Enter is
+        queued behind the text in the same ordered buffer, so it can never
+        overtake it. Returns True if the echo was seen.
         """
         flat_text = text.replace("\r\n", " ").replace("\n", " ")
         flat_text = flat_text.replace("\r", " ").replace("\t", " ")
         flat_text = re.sub(r" {2,}", " ", flat_text).strip()
 
         if sentinel is None:
-            printable = "".join(c for c in flat_text if 0x20 <= ord(c) < 0x7f)
-            sentinel = printable[-32:] if len(printable) >= 8 else printable
-        sentinel_norm = "".join(sentinel.split()).encode("utf-8")
-
-        marker = self._echo_total
-
-        payload = flat_text.encode("utf-8")
-        if self._bracketed_paste_active:
-            self._ibuf += PASTE_START + payload + PASTE_END
+            sentinel_norm = self._sentinel_for(flat_text)
         else:
-            self._ibuf += payload
+            sentinel_norm = "".join(sentinel.split()).encode("utf-8")
 
-        deadline = time.monotonic() + hard_deadline
+        with self._inject_lock:
+            marker = self._echo_total
+            payload = flat_text.encode("utf-8")
+            pasted = self._bracketed_paste_active
+            if pasted:
+                self._enqueue(PASTE_START + payload + PASTE_END)
+            else:
+                self._enqueue(payload)
 
-        while self._ibuf and time.monotonic() < deadline:
-            time.sleep(poll_interval)
+            deadline = time.monotonic() + hard_deadline
+            self._wait_ibuf_drained(deadline, poll_interval)
 
-        detected = False
-        if sentinel_norm:
-            while time.monotonic() < deadline:
-                new_bytes = self._echo_since(marker)
-                if sentinel_norm in self._normalize_for_echo(new_bytes):
-                    detected = True
-                    break
-                time.sleep(poll_interval)
+            detected = False
+            if sentinel_norm:
+                while time.monotonic() < deadline:
+                    echo = self._normalize_for_echo(self._echo_since(marker))
+                    # Claude Code collapses a long paste into a
+                    # "[Pasted text #N +M lines]" placeholder.
+                    if sentinel_norm in echo or (pasted and b"[Pastedtext" in echo):
+                        detected = True
+                        break
+                    time.sleep(poll_interval)
 
-        if detected or submit_on_timeout:
-            try:
-                os.write(self._master_fd, b"\r")
-            except OSError:
-                self._ibuf += b"\r"
-        return detected
+            if detected or submit_on_timeout:
+                self._enqueue(b"\r")
+                self._wait_ibuf_drained(time.monotonic() + 2.0, poll_interval)
+            return detected
 
     def inject_and_submit(self, text: str, delay: float | None = None) -> None:
         """Inject *text* followed by Enter (``\\r``), with a delay between them."""
         if delay is None:
             delay = INJECT_SUBMIT_DELAY_S
 
-        self._ibuf += text.encode("utf-8")
-
-        flush_deadline = time.monotonic() + 10.0
-        while self._ibuf and time.monotonic() < flush_deadline:
-            time.sleep(0.05)
-
-        time.sleep(delay)
-
-        try:
-            os.write(self._master_fd, b"\r")
-        except OSError:
-            self._ibuf += b"\r"
+        with self._inject_lock:
+            self._enqueue(text.encode("utf-8"))
+            self._wait_ibuf_drained(time.monotonic() + 10.0, 0.05)
+            time.sleep(delay)
+            self._enqueue(b"\r")
 
     # ── Hooks for subclasses ──────────────────────────────────────────────
 

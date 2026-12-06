@@ -153,6 +153,6 @@ history(Kind, P, Extra) ->
 %% @doc Newest first.
 -spec read_history(pos_integer()) -> [map()].
 read_history(Limit) ->
-    lists:sublist(lists:reverse(pluto_job_store:read_jsonl(history_path())), Limit).
+    pluto_job_store:read_jsonl_tail(history_path(), Limit).
 
 history_path() -> filename:join(pluto_job_store:home(), ?HOME_FILE_HISTORY).

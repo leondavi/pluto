@@ -22,10 +22,7 @@ Two output formats are supported:
 
 import json
 
-
-# Filtered out of every output mode — these are infrastructure noise
-# the agent should never see.
-_NOISE_PAYLOAD_EVENTS = {"delivery_ack", "status_update", "heartbeat"}
+from agent_friend.events import is_noise
 
 INJECT_FORMAT_NATURAL = "natural"
 INJECT_FORMAT_DETERMINISTIC = "deterministic"
@@ -48,12 +45,7 @@ class MessageFormatter:
 
     @staticmethod
     def _is_noise(msg: dict) -> bool:
-        payload = msg.get("payload")
-        if isinstance(payload, dict) and payload.get("event") in _NOISE_PAYLOAD_EVENTS:
-            return True
-        if msg.get("event") in _NOISE_PAYLOAD_EVENTS:
-            return True
-        return False
+        return is_noise(msg)
 
     @staticmethod
     def format(messages: list[dict], mode: str = INJECT_FORMAT_NATURAL) -> str:
@@ -64,7 +56,11 @@ class MessageFormatter:
 
     @staticmethod
     def format_natural(messages: list[dict]) -> str:
-        """Format messages as natural-language text with ``[Pluto ...]`` headers."""
+        """Format messages as natural-language text with ``[Pluto ...]`` headers.
+
+        Returns ``""`` when nothing renders, so the caller never types a
+        bare header into the agent.
+        """
         parts: list[str] = []
 
         for msg in messages:
@@ -103,9 +99,30 @@ class MessageFormatter:
                     f"[Pluto topic '{topic}' from {sender}]\n"
                     f"{MessageFormatter._j(payload)}"
                 )
+            elif event == "lock_granted":
+                parts.append(
+                    f"[Pluto lock granted] resource={msg.get('resource', '?')} "
+                    f"lock_ref={msg.get('lock_ref', '?')} "
+                    f"wait_ref={msg.get('wait_ref', '?')} "
+                    f"fencing_token={msg.get('fencing_token', '?')}\n"
+                    f"Your queued lock request is now held. Release it when done."
+                )
+            elif event == "wait_timeout":
+                parts.append(
+                    f"[Pluto lock wait timed out] "
+                    f"resource={msg.get('resource', '?')} "
+                    f"wait_ref={msg.get('wait_ref', '?')}\n"
+                    f"You did NOT get this lock; request it again if needed."
+                )
             else:
-                continue
+                # Actionable per agent_friend.events but without a
+                # dedicated template: render it raw rather than drop it.
+                body = {k: v for k, v in msg.items()
+                        if k not in ("seq_token", "prev_seq_token")}
+                parts.append(f"[Pluto {event}]\n{MessageFormatter._j(body)}")
 
+        if not parts:
+            return ""
         header = "Pluto coordination msgs, process each:\n\n"
         return header + "\n\n".join(parts)
 
@@ -120,7 +137,10 @@ class MessageFormatter:
             <E<PLUTO seq=N>>
 
         Messages without a ``seq_token`` are skipped (the marker contract
-        requires one).  The agent is expected to extract the JSON body
+        requires one), except messages carried over from a previous server
+        session (``prev_seq_token``): they are framed with ``seq=0`` because
+        their old seq means nothing to the new session and must never be
+        acked (``ack(0)`` is a no-op).  The agent is expected to extract the JSON body
         between the markers; ack is the wrapper's responsibility but the
         agent MAY ack via ``POST /agents/ack {"up_to_seq": N}``.
         """
@@ -131,7 +151,9 @@ class MessageFormatter:
                 continue
             seq = msg.get("seq_token")
             if seq is None:
-                continue
+                if "prev_seq_token" not in msg:
+                    continue
+                seq = 0
             try:
                 seq_int = int(seq)
             except (TypeError, ValueError):

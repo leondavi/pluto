@@ -69,6 +69,9 @@ link_error(Kind, <<"link_expired">>) ->
     fail(Kind, 410, <<"this SmartTasks link has closed; ask the user for a new one">>);
 link_error(Kind, <<"unknown_link">>) ->
     fail(Kind, 404, <<"this SmartTasks link is not valid; ask the user for a new one">>);
+link_error(Kind, <<"agent_already_joined">>) ->
+    fail(Kind, 409, <<"this name has already joined; pick another name, or ask "
+                      "the user to revoke it (/jobs/member_revoke)">>);
 link_error(Kind, W) ->
     fail(Kind, 503, <<"SmartTasks could not use this link: ", W/binary>>).
 
@@ -244,6 +247,7 @@ status_line(200) -> <<"200 OK">>;
 status_line(400) -> <<"400 Bad Request">>;
 status_line(403) -> <<"403 Forbidden">>;
 status_line(404) -> <<"404 Not Found">>;
+status_line(409) -> <<"409 Conflict">>;
 status_line(410) -> <<"410 Gone">>;
 status_line(503) -> <<"503 Service Unavailable">>;
 status_line(N)   -> integer_to_binary(N).

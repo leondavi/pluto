@@ -45,6 +45,16 @@ def _epoch(start):
         return 0.0
 
 
+# Linux ps derives lstart from the boot time, which it recomputes on every
+# call, so the same process can show a start one second apart in two listings.
+START_SLACK_S = 2
+
+
+def same_start(a, b):
+    """Whether two lstart strings name the same process start (pid reuse check)."""
+    return a == b or abs(_epoch(a) - _epoch(b)) <= START_SLACK_S
+
+
 def cwd_table():
     """{pid: cwd} of this user's processes (empty if lsof is missing)."""
     try:
@@ -80,7 +90,7 @@ class Tracker(threading.Thread):
         with self.lock:
             live = {p for p in self.roots if p in tab}
             # an already-known descendant stays an ancestor after reparenting
-            live |= {p for p, st in self.known.items() if p in tab and tab[p]["start"] == st}
+            live |= {p for p, st in self.known.items() if p in tab and same_start(tab[p]["start"], st)}
             grew = True
             while grew:
                 new = {p for p, r in tab.items() if r["ppid"] in live and p not in live}
@@ -116,8 +126,8 @@ def own_processes(tracker, ws, t0):
     for pid, r in tab.items():
         if pid in skip or r["cmd"].startswith(("ps ", "lsof ")):
             continue
-        tracked = tracker and tracker.known.get(pid) == r["start"]
-        ours = (r["tty"] in ("??", "?", "-") and _epoch(r["start"]) >= int(t0)
+        tracked = tracker and pid in tracker.known and same_start(tracker.known[pid], r["start"])
+        ours = (r["tty"] in ("??", "?", "-") and _epoch(r["start"]) >= int(t0) - START_SLACK_S
                 and (inside in r["cmd"] or (cwds.get(pid, "") + "/").startswith(inside)))
         if tracked or ours:
             out[pid] = r["start"]
@@ -134,7 +144,7 @@ def cleanup(tracker, ws, t0, rounds=4):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             tab = ps_table()
             for pid, start in procs.items():
-                if pid in tab and tab[pid]["start"] == start:
+                if pid in tab and same_start(tab[pid]["start"], start):
                     killed.setdefault(pid, tab[pid]["cmd"][-160:])
                     try:
                         os.kill(pid, sig)
@@ -224,7 +234,7 @@ def crash_tree(agent):
         done.update(new)
     tab, cmds = ps_table(), []
     for p, start in done.items():
-        if p in tab and tab[p]["start"] == start:
+        if p in tab and same_start(tab[p]["start"], start):
             cmds.append(tab[p]["cmd"][:160])
             try:
                 os.kill(p, signal.SIGKILL)

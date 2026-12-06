@@ -102,4 +102,8 @@ def test_mcp_config_shapes():
     two = mcp_config.build(framework="copilot", pluto_entry="p", home="/x", **kw)["mcpServers"]
     assert set(two) == {"smarttasks", "pluto"}
     assert two["smarttasks"]["type"] == "local" and "--attach" in two["smarttasks"]["args"]
-    assert two["smarttasks"]["env"] == {"PLUTO_SMARTTASKS_HOME": "/x"}
+    assert two["smarttasks"]["env"] == {"PLUTO_SMARTTASKS_HOME": "/x",
+                                        "PLUTO_MCP_CLIENT": "copilot"}
+    env = one["smarttasks"]["env"]
+    assert env["CLAUDE_CODE_MESSAGING_SOCKET"] == "${CLAUDE_CODE_MESSAGING_SOCKET:-}"
+    assert env["PLUTO_MCP_CLIENT"] == "claude"

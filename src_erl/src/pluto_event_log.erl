@@ -27,7 +27,7 @@
     fd            :: file:io_device() | undefined,
     file_entries  :: non_neg_integer(),
     seq           :: non_neg_integer(),     %% monotonic event sequence
-    ring          :: list(),                %% recent events (newest first)
+    ring          :: queue:queue(map()),    %% recent events (oldest first)
     ring_size     :: non_neg_integer(),
     ring_max      :: non_neg_integer()
 }).
@@ -79,17 +79,16 @@ init([]) ->
         fd           = Fd,
         file_entries = 0,
         seq          = 0,
-        ring         = [],
+        ring         = queue:new(),
         ring_size    = 0,
         ring_max     = ?RING_MAX
     }}.
 
-handle_call({query, SinceSeq, Limit}, _From, #state{ring = Ring} = State) ->
-    %% Ring is stored newest-first; filter and reverse for chronological order
-    Matching = lists:filter(fun(E) -> maps:get(<<"seq">>, E, 0) > SinceSeq end, Ring),
-    Sorted = lists:reverse(Matching),
-    Result = lists:sublist(Sorted, Limit),
-    {reply, Result, State};
+handle_call({query, SinceSeq, Limit}, _From, #state{ring = Ring} = State)
+  when is_integer(SinceSeq), is_integer(Limit), Limit >= 0 ->
+    {reply, take_after(SinceSeq, Limit, Ring), State};
+handle_call({query, _SinceSeq, _Limit}, _From, State) ->
+    {reply, [], State};
 
 handle_call(_Request, _From, State) ->
     {reply, ok, State}.
@@ -152,12 +151,12 @@ do_log(EventType, Data, #state{seq = Seq, fd = Fd,
             file:write(Fd, Line)
     end,
 
-    %% Update in-memory ring buffer
-    NewRing = case RS >= RM of
-        true  -> [Event | lists:sublist(Ring, RM - 1)];
-        false -> [Event | Ring]
+    %% Update in-memory ring buffer: O(1) amortised, no list copy once full.
+    Ring1 = queue:in(Event, Ring),
+    {NewRing, NewRS} = case RS >= RM of
+        true  -> {queue:drop(Ring1), RM};
+        false -> {Ring1, RS + 1}
     end,
-    NewRS = min(RS + 1, RM),
 
     State#state{
         seq          = NewSeq,
@@ -165,6 +164,21 @@ do_log(EventType, Data, #state{seq = Seq, fd = Fd,
         ring         = NewRing,
         ring_size    = NewRS
     }.
+
+%% @private Up to Limit events with seq > SinceSeq, oldest first. The
+%% ring is in seq order, so skip ahead and stop once Limit are taken.
+take_after(SinceSeq, Limit, Ring) ->
+    take_after(queue:out(Ring), SinceSeq, Limit, []).
+
+take_after(_, _SinceSeq, 0, Acc) ->
+    lists:reverse(Acc);
+take_after({empty, _}, _SinceSeq, _Limit, Acc) ->
+    lists:reverse(Acc);
+take_after({{value, E}, Rest}, SinceSeq, Limit, Acc) ->
+    case maps:get(<<"seq">>, E, 0) > SinceSeq of
+        true  -> take_after(queue:out(Rest), SinceSeq, Limit - 1, [E | Acc]);
+        false -> take_after(queue:out(Rest), SinceSeq, Limit, Acc)
+    end.
 
 %% @private Open the current log file in append mode.
 open_log_file(Dir) ->

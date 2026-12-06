@@ -76,7 +76,7 @@
     var pts = via ? [a, CORE, b] : [a, b];
     var dur = reduce ? 0 : (via ? 900 : 600), t0 = performance.now();
     function step(now) {
-      var t = dur ? Math.min(1, (now - t0) / dur) : 1;
+      var t = dur ? Math.max(0, Math.min(1, (now - t0) / dur)) : 1;
       var seg = pts.length - 1, f = t * seg, i = Math.min(seg - 1, Math.floor(f)), u = f - i;
       u = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
       c.setAttribute('cx', pts[i].x + (pts[i + 1].x - pts[i].x) * u);

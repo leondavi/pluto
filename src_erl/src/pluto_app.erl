@@ -15,7 +15,7 @@
 -export([start/2, stop/1]).
 
 %% Public helpers
--export([server_epoch/0]).
+-export([server_epoch/0, started_at/0, started_at/1]).
 
 %%====================================================================
 %% Application callbacks
@@ -26,6 +26,7 @@
 %% process tries to read them) and then hand control to the supervisor.
 start(_StartType, _StartArgs) ->
     pluto_config:load_json_config(),
+    persistent_term:put({?MODULE, started_at}, erlang:system_time(millisecond)),
     ensure_server_epoch(),
     print_banner(),
     create_ets_tables(),
@@ -43,6 +44,15 @@ start(_StartType, _StartArgs) ->
 server_epoch() ->
     persistent_term:get({?MODULE, server_epoch}, <<"unknown">>).
 
+%% @doc System time (ms) at which the application started.
+-spec started_at() -> integer().
+started_at() ->
+    started_at(erlang:system_time(millisecond)).
+
+-spec started_at(integer()) -> integer().
+started_at(Default) ->
+    persistent_term:get({?MODULE, started_at}, Default).
+
 ensure_server_epoch() ->
     %% A boot is also a clean — there is no persistent token store, so
     %% every restart minted a fresh epoch is correct.
@@ -54,7 +64,9 @@ ensure_server_epoch() ->
     ?LOG_NOTICE("Pluto server_epoch=~s", [Epoch]),
     ok.
 
-%% @doc Called on clean shutdown.  Triggers a final persistence flush.
+%% @doc Called on clean shutdown, after the supervision tree stopped.
+%% The final persistence flush already ran in pluto_persistence:terminate/2
+%% (that server traps exits, so the supervisor's shutdown reaches it).
 stop(_State) ->
     ?LOG_INFO("Pluto shutting down..."),
     ok.

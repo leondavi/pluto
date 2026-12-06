@@ -27,4 +27,4 @@ cd website && python3 -m http.server 8765    # open http://localhost:8765
 
 - **Numbers in charts** live in `js/app.js` (study data) and come from the reports under `docs/research/`.
 - **A new paper**: add an entry to `js/papers-data.js` with `slug`, `title`, `date`, `kicker`, `dek`, `takeaways`, `url` and `html`. It appears in the Papers list and gets its own reading view at `#/papers/<slug>`.
-- **Version badge**: update `v0.6.0` in `index.html` when bumping the version.
+- **Version badge**: update `v0.6.1` in `index.html` when bumping the version.

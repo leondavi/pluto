@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="VERSION.md"><img alt="Version" src="https://img.shields.io/badge/version-0.6.0-4c1d95?style=flat-square"></a>
+  <a href="VERSION.md"><img alt="Version" src="https://img.shields.io/badge/version-0.6.1-4c1d95?style=flat-square"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1f2937?style=flat-square"></a>
   <img alt="Erlang/OTP" src="https://img.shields.io/badge/Erlang%2FOTP-core-a90533?style=flat-square&logo=erlang&logoColor=white">
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white">
@@ -56,7 +56,7 @@ Each connection is its own isolated Erlang process, and OTP restarts any compone
 ./PlutoInstall.sh                                            # Erlang/OTP, rebar3, Python 3.10+
 ./PlutoServer.sh --daemon                                    # TCP :9200 · HTTP :9202
 
-./PlutoMCPFriend.sh   --agent-id coder-1 --role specialist   # Claude Code, native MCP tools
+./PlutoMCPFriend.sh   --agent-id coder-1 --role specialist   # MCP tools: Claude Code, Copilot, Gemini (--client)
 ./PlutoAgentFriend.sh --agent-id coder-2                     # any terminal agent
 ./PlutoSmartTasks.sh                                         # join link: any agent installs pst
 ```
@@ -108,7 +108,7 @@ Pluto is provided **as-is** for research and development, and you are responsibl
   author  = {Leon, David},
   title   = {Pluto: A coordination and messaging server for AI agents},
   url     = {https://github.com/leondavi/pluto},
-  version = {0.6.0},
+  version = {0.6.1},
   year    = {2026}
 }
 ```

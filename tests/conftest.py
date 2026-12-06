@@ -18,10 +18,17 @@ remaining modules — the ``demo_*`` scripts above all — blocked
 indefinitely on connect timeouts and on the 120 s
 ``PlutoServer.sh --daemon`` subprocess.
 
-They are now opt-in. Start a server and set ``PLUTO_LIVE_TESTS=1``:
+They are opt-in:
 
-    ./PlutoServer.sh --daemon
+    (cd src_erl && rebar3 compile)
     PLUTO_LIVE_TESTS=1 pytest tests/
+
+With the flag set, a private Pluto server is started on free ports with
+throwaway state (see ``smart_tasks_server.py``), and PLUTO_HOST /
+PLUTO_PORT / PLUTO_HTTP_PORT point every live module at it. The tests
+never touch a server running on the configured ports. To test an
+already-running server instead, set ``PLUTO_TEST_SERVER=external`` and
+the three env vars yourself.
 
 Without the flag they are skipped at collection, so ``pytest tests/``
 runs the self-contained suite to completion.
@@ -70,6 +77,42 @@ def _is_live_only(path) -> bool:
     return bool(parts) and parts[0].startswith(DEMO_DIR_PREFIX)
 
 
+_private_server = None
+
+
+def pytest_configure(config):
+    """Start the private live-test server before any module is imported
+    (the live modules read their ports at import time)."""
+    global _private_server
+    if not live_tests_enabled():
+        return
+    if os.environ.get("PLUTO_TEST_SERVER", "private").lower() == "external":
+        return
+    import json
+    import tempfile
+    import sys
+    sys.path.insert(0, _TESTS_DIR)
+    from smart_tasks_server import Server
+
+    base = tempfile.mkdtemp(prefix="pluto-live-")
+    srv = Server(base).start()
+    with open(srv.config) as f:
+        tcp_port = json.load(f)["pluto_server"]["host_tcp_port"]
+    os.environ["PLUTO_HOST"] = "127.0.0.1"
+    os.environ["PLUTO_PORT"] = str(tcp_port)
+    os.environ["PLUTO_HTTP_PORT"] = str(srv.port)
+    os.environ["PLUTO_CONFIG"] = srv.config
+    _private_server = srv
+
+
+def pytest_unconfigure(config):
+    if _private_server is not None and _private_server.proc is not None:
+        try:
+            _private_server.kill()
+        except Exception:
+            pass
+
+
 def pytest_ignore_collect(collection_path, config):
     """Skip live-server modules and demos before import, so their
     module-level socket calls and agent spawns never run."""
@@ -82,7 +125,7 @@ def pytest_report_collectionfinish(config, items):
     if not live_tests_enabled():
         return (
             f"skipped live-server modules and {DEMO_DIR_PREFIX}* demos; "
-            f"run a Pluto server and set {_OPT_IN_ENV}=1 to include them"
+            f"set {_OPT_IN_ENV}=1 to run them against a private server"
         )
     return None
 

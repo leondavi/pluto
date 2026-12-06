@@ -628,7 +628,7 @@ def test_runner_crashes_and_replaces_agents(tmp_path, monkeypatch):
         # Killed processes may need a moment to go on a loaded machine; a real
         # leftover stays, and the message says what it is.
         left = pst_procs.own_processes(None, ws, 0)
-        for _ in range(50):
+        for _ in range(150):    # 15 s: CI runners are slow to reap
             if not left:
                 break
             time.sleep(0.1)

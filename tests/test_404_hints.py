@@ -9,7 +9,7 @@ end-to-end against a running Pluto v0.2.7+ server.
 
 Run as a script: python3 tests/test_404_hints.py
 
-Requires the Pluto server running with HTTP on PLUTO_HTTP_PORT (default 9201).
+Requires a Pluto server with HTTP on PLUTO_HTTP_PORT (conftest.py starts a private one).
 """
 
 import json
@@ -19,7 +19,7 @@ import urllib.request
 import urllib.error
 
 HOST      = os.environ.get("PLUTO_HOST", "127.0.0.1")
-HTTP_PORT = int(os.environ.get("PLUTO_HTTP_PORT", "9201"))
+HTTP_PORT = int(os.environ.get("PLUTO_HTTP_PORT", "9202"))
 BASE      = f"http://{HOST}:{HTTP_PORT}"
 
 passed = 0
@@ -156,4 +156,13 @@ if failures:
     for method, path, err in failures:
         print(f"  - {method} {path}: {err}")
 print('=' * 50)
-sys.exit(0 if failed == 0 else 1)
+
+
+def test_all_hint_cases_pass():
+    """pytest entry point: the cases above run at import (conftest has
+    already started the private server by then)."""
+    assert failed == 0, failures
+
+
+if __name__ == "__main__":
+    sys.exit(0 if failed == 0 else 1)

@@ -40,6 +40,12 @@ class Server:
     def start(self):
         env = dict(os.environ, PLUTO_CONFIG=self.config,
                    PLUTO_SMARTTASKS_HOME=self.home)
+        # The server honours these over its config file (v0.6.1); a
+        # private server must use only its own config, not whatever the
+        # caller (or conftest's session-wide live server) exported.
+        for k in ("PLUTO_HOST", "PLUTO_PORT", "PLUTO_HTTP_PORT",
+                  "PLUTO_STATE_DIR"):
+            env.pop(k, None)
         ebin = os.path.join(ROOT, "src_erl", "_build", "default", "lib",
                             "pluto", "ebin")
         self.log = open(os.path.join(self.base, "server.log"), "ab")

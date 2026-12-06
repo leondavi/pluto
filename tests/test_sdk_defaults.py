@@ -41,12 +41,21 @@ class TestSnapshotPaths(unittest.TestCase):
         import utils.snapshot_helper as sh
         importlib.reload(sh)
 
-    def test_default_dir_is_durable(self):
+    def test_pluto_home_overrides_dir(self):
         with tempfile.TemporaryDirectory() as home:
             sh = self._reload(home)
             self.assertEqual(sh.DEFAULT_SNAPSHOT_DIR,
                              os.path.join(home, "snapshots"))
-            self.assertFalse(sh.DEFAULT_SNAPSHOT_DIR.startswith("/tmp/"))
+
+    def test_default_dir_is_durable(self):
+        # Without PLUTO_HOME the snapshots live under ~/.pluto, not /tmp.
+        import utils.snapshot_helper as sh
+        env = {k: v for k, v in os.environ.items() if k != "PLUTO_HOME"}
+        env["HOME"] = "/home/someone"
+        with mock.patch.dict(os.environ, env, clear=True):
+            sh = importlib.reload(sh)
+        self.assertEqual(sh.DEFAULT_SNAPSHOT_DIR, "/home/someone/.pluto/snapshots")
+        self.assertFalse(sh.DEFAULT_SNAPSHOT_DIR.startswith("/tmp/"))
 
     def test_resume_falls_back_to_legacy_dir(self):
         with tempfile.TemporaryDirectory() as home, \

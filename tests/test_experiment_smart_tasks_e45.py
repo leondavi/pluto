@@ -644,3 +644,22 @@ def test_runner_crashes_and_replaces_agents(tmp_path, monkeypatch):
 
 def test_files_stay_small():
     assert len(open(__file__).readlines()) < 1000
+
+
+def test_cleanup_tolerates_start_time_drift(monkeypatch, tmp_path):
+    """Linux ps may list the same process one second apart between two calls;
+    a leftover must still be killed, not mistaken for a reused pid."""
+    ws = str(tmp_path / "ws")
+    t0 = time.time()
+    starts = iter(time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(t0 + (i % 2)))
+                  for i in range(10 ** 6))
+    monkeypatch.setattr(pst_procs, "ps_table", lambda: {4242: dict(
+        ppid=1, tty="?", start=next(starts), cmd=f"python {ws}/bin/sweep.pyc --job 12")})
+    monkeypatch.setattr(pst_procs, "cwd_table", dict)
+    monkeypatch.setattr(pst_procs.time, "sleep", lambda s: None)
+    sent = []
+    monkeypatch.setattr(pst_procs.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    assert pst_procs.cleanup(None, ws, t0) == [f"python {ws}/bin/sweep.pyc --job 12"]
+    assert (4242, pst_procs.signal.SIGKILL) in sent
+    assert pst_procs.same_start("Sun Dec  6 15:32:20 2026", "Sun Dec  6 15:32:21 2026")
+    assert not pst_procs.same_start("Sun Dec  6 15:32:20 2026", "Sun Dec  6 15:40:20 2026")

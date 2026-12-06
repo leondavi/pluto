@@ -183,7 +183,7 @@
     // message packets: sender -> core -> receiver
     packets = packets.filter(function (pk) { return now - pk.start < pk.dur; });
     packets.forEach(function (pk) {
-      var t = (now - pk.start) / pk.dur, x, y;
+      var t = Math.max(0, (now - pk.start) / pk.dur), x, y;
       if (t < 0.5) { var u = ease(t * 2); x = lerp(pk.from.p.x, cx, u); y = lerp(pk.from.p.y, cy, u); }
       else { var v = ease((t - 0.5) * 2); x = lerp(cx, pk.to.p.x, v); y = lerp(cy, pk.to.p.y, v); }
       var g = ctx.createRadialGradient(x, y, 0, x, y, 12);

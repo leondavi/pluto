@@ -13,19 +13,61 @@ unrelated MCP servers an agent might have configured simultaneously.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import logging
 import os
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from agent_mcp_friend.inbox import InboxManager
 from agent_mcp_friend.lock_manager import LockManager
 from agent_mcp_friend.notifier import Notifier
-from pluto_client import PlutoHttpClient
+from pluto_client import PlutoError, PlutoHttpClient
+from pluto_sdk.errors import SessionLostError
 
 logger = logging.getLogger("pluto_mcp_friend.tools")
+
+# Tool annotations (MCP 2025-06-18+). Read-only tools may be run in
+# parallel by the host; nothing here deletes user data, so no tool is
+# marked destructive. Pluto is a closed system: openWorldHint=False.
+_READ_ONLY = frozenset({
+    "pluto_list_agents", "pluto_find_agents", "pluto_lock_info",
+    "pluto_list_locks", "pluto_task_list", "pluto_session",
+    "pluto_health", "pluto_heartbeat",
+})
+_IDEMPOTENT = frozenset({
+    "pluto_lock_renew", "pluto_lock_release", "pluto_set_status",
+    "pluto_subscribe", "pluto_set_delivery_mode",
+})
+# Kept loaded even when the host defers MCP tools behind tool search, so
+# the agent can always read and answer its inbox without a search hop.
+_ALWAYS_LOAD = frozenset({"pluto_recv", "pluto_send"})
+
+# Upper bound for any blocking call, per host. Claude Code moves an MCP
+# call that runs past 120 s into a background task, Copilot CLI times
+# tools out after 30 s and Codex after 60 s. Override with
+# PLUTO_MCP_MAX_BLOCK_S.
+_MAX_BLOCK_S_BY_CLIENT = {"claude": 110, "copilot": 25, "codex": 55,
+                          "gemini": 110}
+
+
+def _max_block_s() -> float:
+    raw = os.environ.get("PLUTO_MCP_MAX_BLOCK_S", "").strip()
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            logger.warning("ignoring invalid PLUTO_MCP_MAX_BLOCK_S=%r", raw)
+    client = os.environ.get("PLUTO_MCP_CLIENT", "claude").strip().lower()
+    return float(_MAX_BLOCK_S_BY_CLIENT.get(client, 110))
+
+
+def _title(name: str) -> str:
+    return "Pluto: " + name.removeprefix("pluto_").replace("_", " ")
 
 
 def _mcp_inherited() -> Optional[bool]:
@@ -70,13 +112,55 @@ def register_tools(
     the default block duration of ``pluto_wait_for_messages``.
     """
 
+    max_block_s = _max_block_s()
+
+    def _tool(*, name: str, description: str):
+        """``mcp.tool`` plus title, annotations and host hints."""
+        annotations = ToolAnnotations(
+            title=_title(name),
+            readOnlyHint=name in _READ_ONLY,
+            destructiveHint=False,
+            idempotentHint=name in _READ_ONLY or name in _IDEMPOTENT,
+            openWorldHint=False,
+        )
+        meta = {"anthropic/alwaysLoad": True} if name in _ALWAYS_LOAD else None
+        return mcp.tool(name=name, title=_title(name),
+                        description=description,
+                        annotations=annotations, meta=meta)
+
+    def _cap(seconds: float) -> float:
+        return min(max(0.0, float(seconds)), max_block_s)
+
     async def _run(fn, *args, **kwargs) -> Any:
         # Every tool's first HTTP hop routes through here, so binding the
         # MCP session at this choke point (plus the explicit calls in the
         # network-free inbox tools) guarantees notifications work no
         # matter which tool the agent happens to call first.
         _bind_session()
-        return await asyncio.to_thread(fn, *args, **kwargs)
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except SessionLostError as exc:
+            raise ToolError(
+                f"Pluto session expired ({exc.reason}). The adapter "
+                f"re-registers automatically within a few seconds; retry "
+                f"this call. Locks held by the old session are released."
+            ) from exc
+        except PlutoError as exc:
+            if "not registered" in str(exc):
+                raise ToolError(
+                    f"Not registered with Pluto yet: the server at "
+                    f"{client.base_url} was unreachable. The adapter "
+                    f"retries in the background; start the server "
+                    f"(./PlutoServer.sh --daemon, check with --status) "
+                    f"and retry this call."
+                ) from exc
+            raise ToolError(f"Pluto error: {exc}") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise ToolError(
+                f"Cannot reach the Pluto server at {client.base_url} "
+                f"({exc}). Check ./PlutoServer.sh --status; the adapter "
+                f"reconnects on its own once the server is back."
+            ) from exc
 
     def _attach_lost(result: Any) -> Any:
         """Attach any lock-loss events the agent hasn't seen yet as
@@ -93,7 +177,11 @@ def register_tools(
         """
         lost = lock_mgr.take_lost()
         identity = _identity_notice_once()
-        if not lost and identity is None:
+        session = (server.take_session_notice()
+                   if server is not None
+                   and hasattr(server, "take_session_notice") else None)
+        hint = _session_error_hint(result)
+        if not lost and identity is None and session is None and hint is None:
             return result
         if isinstance(result, dict):
             result = dict(result)
@@ -103,9 +191,20 @@ def register_tools(
             result["_pluto_lock_lost"] = lost
         if identity is not None:
             result["_pluto_identity"] = identity
+        if session is not None:
+            result["_pluto_session"] = session
+        if hint is not None:
+            result.setdefault("recovery_hint", hint)
         return result
 
-    _identity_announced = [False]
+    def _session_error_hint(result: Any) -> Optional[str]:
+        if (isinstance(result, dict) and result.get("status") == "error"
+                and result.get("reason") in SessionLostError.REASONS):
+            return ("Pluto session expired; the adapter re-registers "
+                    "automatically within a few seconds. Retry the call.")
+        return None
+
+    _identity_announced = [None]
 
     def _requested_agent_id() -> Optional[str]:
         return getattr(server, "requested_agent_id", None) if server else None
@@ -116,9 +215,10 @@ def register_tools(
         the model believes it is the id from the role prompt and peers
         keep messaging a name that routes elsewhere."""
         requested = _requested_agent_id()
-        if requested is None or _identity_announced[0]:
+        key = (requested, client.agent_id)
+        if requested is None or _identity_announced[0] == key:
             return None
-        _identity_announced[0] = True
+        _identity_announced[0] = key
         return (
             f"IMPORTANT: this session is registered with Pluto as "
             f"'{client.agent_id}', NOT '{requested}' (that name was already "
@@ -153,7 +253,7 @@ def register_tools(
 
     # ── Messaging ─────────────────────────────────────────────────────────
 
-    @mcp.tool(
+    @_tool(
         name="pluto_send",
         description=(
             "Send a direct message to another Pluto agent. The recipient "
@@ -165,7 +265,7 @@ def register_tools(
         resp = await _run(client.send, to, payload)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_broadcast",
         description=(
             "Broadcast a message to every connected Pluto agent. Use "
@@ -177,7 +277,7 @@ def register_tools(
         resp = await _run(client.broadcast, payload)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_recv",
         description=(
             "Drain pending Pluto inbox messages addressed to this agent. "
@@ -194,7 +294,7 @@ def register_tools(
         messages = await inbox.drain()
         return _attach_lost({"messages": messages, "count": len(messages)})
 
-    @mcp.tool(
+    @_tool(
         name="pluto_pop",
         description=(
             "Pop and ack ONE inbox message; returns {message, remaining, "
@@ -205,7 +305,7 @@ def register_tools(
     )
     async def pluto_pop(wait_s: float = 0.0) -> dict:
         _bind_session()
-        msg, remaining = await inbox.pop_one(wait_s=float(wait_s))
+        msg, remaining = await inbox.pop_one(wait_s=_cap(wait_s))
         return _attach_lost({
             "message": msg,
             "remaining": remaining,
@@ -213,7 +313,7 @@ def register_tools(
             "delivery_mode": inbox.delivery_mode,
         })
 
-    @mcp.tool(
+    @_tool(
         name="pluto_set_delivery_mode",
         description=(
             "Set inbox delivery mode: 'batch' (default; drains everything "
@@ -241,7 +341,7 @@ def register_tools(
     # interpolating _wait_default (in the text OR as a signature default)
     # makes tools/list vary per deployment, breaking prompt-prefix
     # caching across agents. TestCacheStability pins this.
-    @mcp.tool(
+    @_tool(
         name="pluto_wait_for_messages",
         description=(
             "Block until at least one Pluto message arrives or timeout_s "
@@ -252,10 +352,10 @@ def register_tools(
     async def pluto_wait_for_messages(timeout_s: Optional[int] = None) -> dict:
         _bind_session()
         effective = _wait_default if timeout_s is None else int(timeout_s)
-        messages = await inbox.wait_for_messages(timeout_s=float(effective))
+        messages = await inbox.wait_for_messages(timeout_s=_cap(effective))
         return _attach_lost({"messages": messages, "count": len(messages)})
 
-    @mcp.tool(
+    @_tool(
         name="pluto_inbox_watch",
         description=(
             "Single-slice inbox watcher: blocks up to wait_timeout_s "
@@ -274,12 +374,12 @@ def register_tools(
         drain: bool = True,
     ) -> dict:
         _bind_session()
-        slice_s = float(wait_timeout_s) if wait_timeout_s else float(_wait_default)
+        slice_s = _cap(wait_timeout_s if wait_timeout_s else _wait_default)
         # Default the total budget to the slice so the tool call returns
         # inside one slice (≤ wait_timeout_s seconds). Callers on clients
         # without a stream-silence watchdog can pass a larger max_total_s
         # explicitly to get the multi-slice durable-loop behavior.
-        total_s = float(max_total_s) if max_total_s else slice_s
+        total_s = _cap(max_total_s) if max_total_s else slice_s
         resp = await inbox.watch_durable(
             inbox_id=inbox_id,
             wait_timeout_s=slice_s,
@@ -295,7 +395,7 @@ def register_tools(
             return resp
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_heartbeat",
         description=(
             "Cheap liveness probe. Returns immediately with "
@@ -317,7 +417,7 @@ def register_tools(
             "notifications_enabled": notifier.enabled if notifier else False,
         })
 
-    @mcp.tool(
+    @_tool(
         name="pluto_publish",
         description="Publish a message to a topic channel.",
     )
@@ -331,7 +431,7 @@ def register_tools(
         )
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_subscribe",
         description="Subscribe to a topic channel.",
     )
@@ -341,7 +441,7 @@ def register_tools(
 
     # ── Agent discovery ───────────────────────────────────────────────────
 
-    @mcp.tool(
+    @_tool(
         name="pluto_list_agents",
         description=(
             "List all currently connected Pluto agents with their status, "
@@ -352,7 +452,7 @@ def register_tools(
         agents = await _run(client.list_agents_detailed)
         return await _finish({"agents": agents})
 
-    @mcp.tool(
+    @_tool(
         name="pluto_find_agents",
         description=(
             "Find agents by attribute filter. The filter is a dict of "
@@ -369,24 +469,43 @@ def register_tools(
     # wait_ref -> (resource, ttl_ms) for queued acquires with auto_renew, so
     # the lock is put under auto-renewal the moment its grant arrives.
     _pending_waits: dict[str, tuple[str, int]] = {}
+    # Grants that landed before their acquire call returned "wait" (the
+    # peek loop can beat the HTTP response). Bounded: only the newest
+    # few are kept.
+    _orphan_grants: dict[str, dict] = {}
+    _ORPHAN_MAX = 64
+
+    def _forget_waits() -> None:
+        # Waits belong to the old session; the server dropped them.
+        _pending_waits.clear()
+        _orphan_grants.clear()
+
+    if hasattr(inbox, "on_session_reset"):
+        inbox.on_session_reset(_forget_waits)
 
     async def _on_grant(messages: list[dict]) -> None:
         for m in messages:
-            pending = _pending_waits.pop(str(m.get("wait_ref")), None)
-            if pending is None:
+            if m.get("event") != "lock_granted" or not m.get("lock_ref"):
                 continue
-            if m.get("event") == "lock_granted" and m.get("lock_ref"):
-                await lock_mgr.register(m["lock_ref"], *pending)
+            wait_ref = str(m.get("wait_ref"))
+            pending = _pending_waits.pop(wait_ref, None)
+            if pending is None:
+                _orphan_grants[wait_ref] = m
+                while len(_orphan_grants) > _ORPHAN_MAX:
+                    _orphan_grants.pop(next(iter(_orphan_grants)))
+                continue
+            await lock_mgr.register(m["lock_ref"], *pending,
+                                    m.get("fencing_token"))
 
     inbox.on_new_message(_on_grant)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_lock_acquire",
         description=(
             "Acquire a lock on a resource. mode is 'write' (exclusive) or "
             "'read' (shared). ttl_ms is the lease duration. If "
             "auto_renew=true (default) the wrapper renews the lock at "
-            "TTL/2 until pluto_lock_release is called or the session ends."
+            "TTL/3 until pluto_lock_release is called or the session ends."
             "\n\nResponse: status='ok' with lock_ref + fencing_token if "
             "granted; status='wait' with wait_ref if queued (the lock will "
             "arrive later as a Pluto message and appear in _pluto_inbox)."
@@ -394,20 +513,28 @@ def register_tools(
     )
     async def pluto_lock_acquire(
         resource: str,
-        mode: str = "write",
+        mode: Literal["write", "read"] = "write",
         ttl_ms: int = 30000,
         max_wait_ms: Optional[int] = None,
         auto_renew: bool = True,
     ) -> dict:
+        if not 1000 <= int(ttl_ms) <= 3_600_000:
+            raise ToolError("ttl_ms must be between 1000 and 3600000")
         resp = await _run(client.acquire, resource, mode, ttl_ms, max_wait_ms)
         if auto_renew and resp.get("status") == "ok" and resp.get("lock_ref"):
-            await lock_mgr.register(resp["lock_ref"], resource, ttl_ms)
+            await lock_mgr.register(resp["lock_ref"], resource, ttl_ms,
+                                    resp.get("fencing_token"))
         elif auto_renew and resp.get("status") == "wait" and resp.get("wait_ref"):
-            # Granted later via a lock_granted inbox event; see _on_grant.
-            _pending_waits[resp["wait_ref"]] = (resource, ttl_ms)
+            early = _orphan_grants.pop(str(resp["wait_ref"]), None)
+            if early is not None:
+                await lock_mgr.register(early["lock_ref"], resource, ttl_ms,
+                                        early.get("fencing_token"))
+            else:
+                # Granted later via a lock_granted inbox event; see _on_grant.
+                _pending_waits[resp["wait_ref"]] = (resource, ttl_ms)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_lock_release",
         description="Release a lock previously acquired via pluto_lock_acquire.",
     )
@@ -416,7 +543,7 @@ def register_tools(
         resp = await _run(client.release, lock_ref)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_lock_renew",
         description=(
             "Manually renew a lock TTL. Usually unnecessary — locks are "
@@ -427,7 +554,7 @@ def register_tools(
         resp = await _run(client.renew, lock_ref, ttl_ms)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_lock_info",
         description=(
             "Inspect lock state for a resource: current holders, last "
@@ -438,7 +565,7 @@ def register_tools(
         resp = await _run(client.resource_info, resource)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_list_locks",
         description="List every active lock on the Pluto server.",
     )
@@ -448,7 +575,7 @@ def register_tools(
 
     # ── Tasks ─────────────────────────────────────────────────────────────
 
-    @mcp.tool(
+    @_tool(
         name="pluto_task_assign",
         description=(
             "Assign a task to another agent. The recipient receives a "
@@ -466,7 +593,7 @@ def register_tools(
             inbox.note_assigned_task(resp["task_id"])
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_task_update",
         description=(
             "Update task status. Common transitions: 'in_progress' when "
@@ -482,7 +609,7 @@ def register_tools(
         resp = await _run(client.task_update, task_id, status, result or {})
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_task_list",
         description="List tasks, optionally filtered by assignee or status.",
     )
@@ -495,7 +622,7 @@ def register_tools(
 
     # ── Status / introspection ────────────────────────────────────────────
 
-    @mcp.tool(
+    @_tool(
         name="pluto_set_status",
         description=(
             "Set this agent's custom status string (e.g. 'busy', 'idle', "
@@ -507,7 +634,7 @@ def register_tools(
         resp = await _run(client.set_status, custom_status)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_snapshot_self",
         description=(
             "Capture a self-restorable snapshot of this agent's Pluto state. "
@@ -515,8 +642,8 @@ def register_tools(
             "coordination-state JSON the agent should write to "
             "<output_dir>/<agent_id>.plut and 'prompt' is a markdown "
             "recovery prompt for <agent_id>-recovery.md. Pass output_dir "
-            "(defaults to /tmp/pluto/snapshots) to also write both files "
-            "to disk and have the file paths returned."
+            "to also write both files to disk and have the file paths "
+            "returned."
         ),
     )
     async def pluto_snapshot_self(
@@ -538,7 +665,7 @@ def register_tools(
             resp = {"status": "ok", **snap}
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_restore_from_snapshot",
         description=(
             "Restore a previously saved Pluto state from a .plut payload. "
@@ -561,7 +688,7 @@ def register_tools(
         resp = await _run(client.restore_from_snapshot, plut)
         return await _finish(resp)
 
-    @mcp.tool(
+    @_tool(
         name="pluto_session",
         description=(
             "Read-only diagnostic. Returns this MCP adapter's "
@@ -602,16 +729,16 @@ def register_tools(
             out["push"] = push.summary()
         return out
 
-    @mcp.tool(
+    @_tool(
         name="pluto_health",
         description=(
             "End-to-end health probe. Reports MCP-adapter state (always 'ok' "
             "if this tool returns), a live HTTP ping to the Pluto server, "
             "the background peek-loop liveness, and the most recent "
             "auto-snapshot info. Diagnosis: pluto_server != 'ok' → server "
-            "unreachable; agent_registered false → session lost (relaunch "
-            "with --resume); peek_loop.unrecoverable → terminal session "
-            "loss (relaunch); peek_loop.stalled → HTTP listener wedged."
+            "unreachable; agent_registered false → session lost (the "
+            "adapter re-registers on its own); peek_loop.stalled → HTTP "
+            "listener wedged."
         ),
     )
     async def pluto_health() -> dict:
@@ -668,10 +795,9 @@ def register_tools(
         if epoch_mismatch:
             out["server_restarted"] = True
             out["recovery_hint"] = (
-                "Server epoch changed — Pluto was restarted/cleaned. "
-                "Your token is dead. Relaunch PlutoMCPFriend "
-                "(./PlutoMCPFriend.sh --agent-id "
-                f"{client.agent_id} --resume) to re-register."
+                "Server epoch changed — Pluto was restarted. The adapter "
+                "re-registers automatically within a few seconds; locks "
+                "held by the old session were released."
             )
         if server is not None and getattr(server, "autosnap", None) is not None:
             autosnap = server.autosnap

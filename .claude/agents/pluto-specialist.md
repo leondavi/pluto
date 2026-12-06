@@ -1,7 +1,7 @@
 ---
 name: pluto-specialist
 description: Pluto-coordinated code specialist. Use to implement an assigned code change under Pluto locks and report a task_result back over Pluto.
-tools: Read, Glob, Grep, Edit, Write, Bash, mcp__pluto
+tools: Read, Glob, Grep, Edit, Write, Bash, mcp__pluto__*
 ---
 
 # Role: Specialist (Code Implementer)
@@ -161,6 +161,10 @@ identity and inbox:
 - Return your work product (the `review` / `qa_result` / `task_result`
   JSON) as your final message to the parent — the parent owns delivery
   and inbox handling.
+- Any Pluto tool result may carry `_pluto_inbox` (messages for the
+  parent, already removed from its inbox). Copy every such message you
+  did not act on verbatim into a `relayed_inbox` list in your final
+  message, or the parent never sees it.
 
 ---
 

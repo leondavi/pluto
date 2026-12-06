@@ -22,7 +22,7 @@ from pluto_client_def import (
     DEFAULT_TIMEOUT,
     STATUS_OK,
 )
-from pluto_sdk.errors import PlutoError
+from pluto_sdk.errors import PlutoError, SessionLostError
 from pluto_sdk.http_pool import HTTPConnectionPool
 from pluto_sdk.snapshot_files import write_snapshot_files
 
@@ -131,6 +131,20 @@ class PlutoHttpClient:
         return self._request(method, path, body, timeout=timeout,
                              extra_headers=extra_headers)
 
+    @staticmethod
+    def _check_session(resp: dict) -> dict:
+        """Raise :class:`SessionLostError` if *resp* says the token is dead.
+
+        Session-scoped reads used to map an error body to an empty
+        result, so a client whose session had expired kept polling an
+        empty inbox forever without noticing.
+        """
+        if isinstance(resp, dict) and resp.get("status") == "error":
+            reason = str(resp.get("reason") or "")
+            if reason in SessionLostError.REASONS:
+                raise SessionLostError(reason)
+        return resp
+
     def _require_token(self) -> str:
         """Return the session token, or raise if :meth:`register` has not
         succeeded (or :meth:`unregister` already ran)."""
@@ -180,7 +194,8 @@ class PlutoHttpClient:
     def heartbeat(self) -> dict:
         """Send a heartbeat to keep the HTTP session alive."""
         self._require_token()
-        return self._post("/agents/heartbeat", {"token": self.token})
+        return self._check_session(
+            self._post("/agents/heartbeat", {"token": self.token}))
 
     def poll(self) -> List[dict]:
         """Poll for queued messages. Also acts as a heartbeat."""
@@ -362,9 +377,9 @@ class PlutoHttpClient:
         giving at-least-once semantics.
         """
         self._require_token()
-        resp = self._get(
+        resp = self._check_session(self._get(
             f"/agents/peek?token={self.token}&since_token={int(since_token)}"
-        )
+        ))
         return resp.get("messages", [])
 
     def ack(self, up_to_seq: int) -> int:
@@ -374,10 +389,10 @@ class PlutoHttpClient:
         Returns the number of messages drained.  Idempotent.
         """
         self._require_token()
-        resp = self._post(
+        resp = self._check_session(self._post(
             "/agents/ack",
             {"token": self.token, "up_to_seq": int(up_to_seq)},
-        )
+        ))
         return int(resp.get("drained", 0))
 
     def update_ttl(self, ttl_ms: int) -> dict:

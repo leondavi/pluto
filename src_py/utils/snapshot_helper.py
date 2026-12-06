@@ -23,7 +23,18 @@ from typing import Callable, Optional
 
 logger = logging.getLogger("pluto.snapshot_helper")
 
-DEFAULT_SNAPSHOT_DIR = "/tmp/pluto/snapshots"
+def pluto_home() -> str:
+    """Durable per-user Pluto directory (``$PLUTO_HOME``, else ~/.pluto).
+
+    Not /tmp: macOS and systemd-tmpfiles clean /tmp, and a snapshot that
+    vanished cannot be resumed.
+    """
+    return os.path.expanduser(os.environ.get("PLUTO_HOME") or "~/.pluto")
+
+
+DEFAULT_SNAPSHOT_DIR = os.path.join(pluto_home(), "snapshots")
+#: Where snapshots lived before v0.6.1; --resume still looks there.
+LEGACY_SNAPSHOT_DIR = "/tmp/pluto/snapshots"
 DEFAULT_AUTO_SNAPSHOT_INTERVAL_S = 7200  # 2 hours
 
 
@@ -42,6 +53,12 @@ def resolve_resume_path(
       and log a warning listing the candidates.
     Returns the path or None (warn-and-continue contract).
     """
+    if agent_id and snapshot_dir == DEFAULT_SNAPSHOT_DIR:
+        legacy = snapshot_path_for(agent_id, LEGACY_SNAPSHOT_DIR)
+        if (not os.path.isfile(snapshot_path_for(agent_id, snapshot_dir))
+                and os.path.isfile(legacy)):
+            logger.info("--resume: using pre-0.6.1 snapshot %s", legacy)
+            return legacy
     if not os.path.isdir(snapshot_dir):
         logger.warning(
             "--resume: snapshot dir %s does not exist; starting fresh", snapshot_dir,

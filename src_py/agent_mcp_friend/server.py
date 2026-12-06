@@ -44,6 +44,35 @@ from utils.snapshot_helper import (
 
 logger = logging.getLogger("pluto_mcp_friend.server")
 
+# Sent once at initialize. With tool search on, hosts load only tool
+# names plus these instructions up front, so they must say which tool to
+# reach for. Keep config-independent (prompt caching) and well under the
+# 4096-character truncation limit.
+SERVER_INSTRUCTIONS = """Pluto coordinates this agent with other agents: messages, locks, tasks.
+
+Inbox: messages for you arrive on any Pluto tool result as `_pluto_inbox`.
+At the start of a turn where you have not called another Pluto tool,
+call pluto_recv. To block until something arrives, call
+pluto_wait_for_messages (bounded; returns [] on timeout).
+
+Messaging: pluto_send (direct, preferred), pluto_broadcast (everyone),
+pluto_publish / pluto_subscribe (topics). Discover peers with
+pluto_list_agents or pluto_find_agents.
+
+Shared resources: take pluto_lock_acquire before editing a file or other
+resource a peer might touch, and pluto_lock_release when done. Locks are
+renewed automatically. If a result carries `_pluto_lock_lost`, stop
+writing to that resource: the lock is gone. Use the fencing_token from
+the grant when the resource supports it.
+
+Tasks: pluto_task_assign, pluto_task_update (in_progress, completed with
+a result, failed with a reason), pluto_task_list.
+
+Health: pluto_session (local, no network) and pluto_health (end to end).
+Fields named `_pluto_identity` or `_pluto_session` report identity or
+session changes; read and follow them.
+"""
+
 
 class PlutoMCPServer:
     """MCP-server adapter for Pluto.
@@ -61,7 +90,7 @@ class PlutoMCPServer:
         *,
         agent_id: str,
         host: str = "127.0.0.1",
-        http_port: int = 9201,
+        http_port: int = 9202,
         ttl_ms: int = 600_000,
         wait_timeout_s: int = 300,
         iterations: int = 15,
@@ -101,21 +130,23 @@ class PlutoMCPServer:
         )
         self.inbox = InboxManager(self.client)
         self.lock_mgr = LockManager(self.client)
+        self.inbox.set_session_recovery(self._recover_session)
+        self._ever_registered = False
+        self._session_notice: Optional[dict] = None
+        self._recover_lock: Optional[asyncio.Lock] = None
+        self._last_register_resp: Optional[dict] = None
 
-        # Phase-2 seam: MCP notifications. Gated behind the
-        # PLUTO_MCP_NOTIFICATIONS env var; default off. When on, we will
-        # emit notifications/inboxMessage on arrival and
-        # notifications/watcherError on hard watcher failures. The wire
-        # format is not yet implemented — this attribute exists so that
-        # downstream hook points can no-op cleanly today and light up
-        # later behind a single flag without code churn.
+        # Optional MCP notifications (resources/updated + logging
+        # messages), off unless PLUTO_MCP_NOTIFICATIONS is set. Hosts do
+        # not show these to the model, and MCP 2026-07-28 forbids
+        # unsolicited notifications/message, so push wakeups below are
+        # the delivery path that matters.
         self.notifications_enabled = (
             os.environ.get("PLUTO_MCP_NOTIFICATIONS", "").strip().lower()
             in ("1", "true", "yes", "on")
         )
         self.notifier = Notifier(enabled=self.notifications_enabled)
         self.inbox.set_notifier(self.notifier)
-        self.inbox.on_new_message(self._notify_inbox_message)
 
         # Claude Code push wakeups: write a metadata-only user message to
         # the host session's inbox socket when actionable messages land,
@@ -131,13 +162,7 @@ class PlutoMCPServer:
 
         self.mcp = FastMCP(
             name="pluto",
-            instructions=(
-                "Pluto coordination tools. Call pluto_recv at the start of "
-                "each turn to drain the inbox; or check the _pluto_inbox "
-                "field on any other Pluto tool result. Use pluto_send / "
-                "pluto_broadcast for messaging, pluto_lock_* for "
-                "concurrency control, pluto_task_* for task coordination."
-            ),
+            instructions=SERVER_INSTRUCTIONS,
             lifespan=self._lifespan,
         )
 
@@ -271,37 +296,26 @@ class PlutoMCPServer:
                 description=description,
             )(make_handler())
 
-    # ── Notification seam (phase-2 stub) ──────────────────────────────────
-
-    async def _notify_inbox_message(self, messages: list) -> None:
-        """Legacy seam — phase-2 wire format now lives in
-        :class:`Notifier`, which the inbox calls directly via
-        ``set_notifier``. This handler stays registered for diagnostic
-        symmetry (always-on debug log of fire events).
-        """
-        logger.debug(
-            "_absorb fan-out: %d fresh message(s); notifier.enabled=%s",
-            len(messages), self.notifications_enabled,
-        )
-
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
     @asynccontextmanager
     async def _lifespan(self, _server):
-        """FastMCP lifespan: register, start inbox, then tear down."""
+        """FastMCP lifespan: register, start inbox, then tear down.
+
+        If Pluto is unreachable at startup the inbox loop still starts and
+        keeps retrying registration (see ``_recover_session``), so the
+        tools start working once the server is up, without /mcp.
+        """
         registered = await asyncio.to_thread(self._register_blocking)
-        if registered and self.restore_path:
-            await asyncio.to_thread(self._restore_from_file_blocking)
-        if registered and self.auto_snapshot_enabled:
-            self.autosnap = AutoSnapshotter(
-                save_fn=self.client.save_snapshot_files,
-                snapshot_dir=self.snapshot_dir,
-                interval_s=self.auto_snapshot_interval_s,
+        if registered:
+            await self._on_first_registration()
+        else:
+            logger.warning(
+                "Pluto at %s:%d unreachable; retrying registration in the "
+                "background", self.host, self.http_port,
             )
-            self.autosnap.start()
         try:
-            if registered:
-                self.inbox.start()
+            self.inbox.start()
             yield {"agent_id": self.agent_id}
         finally:
             if self.autosnap is not None:
@@ -317,6 +331,81 @@ class PlutoMCPServer:
                 except Exception as exc:
                     logger.debug("Unregister on shutdown failed: %s", exc)
 
+    async def _on_first_registration(self) -> None:
+        self._ever_registered = True
+        if self.restore_path:
+            await asyncio.to_thread(self._restore_from_file_blocking)
+        if self.auto_snapshot_enabled and self.autosnap is None:
+            self.autosnap = AutoSnapshotter(
+                save_fn=self.client.save_snapshot_files,
+                snapshot_dir=self.snapshot_dir,
+                interval_s=self.auto_snapshot_interval_s,
+            )
+            self.autosnap.start()
+
+    async def _recover_session(self, reason: str) -> bool:
+        """(Re-)register with Pluto. Called by the inbox loop.
+
+        ``reason`` is ``not_registered`` when the first registration has
+        not succeeded yet, else the server's rejection reason. After a
+        re-registration every auto-renewed lock is reported lost (the
+        server released them with the old session) and a one-shot
+        ``_pluto_session`` notice is queued for the agent.
+        """
+        if self._recover_lock is None:
+            self._recover_lock = asyncio.Lock()
+        async with self._recover_lock:
+            first = not self._ever_registered
+            old_epoch = self.client.server_epoch
+            # The dead token stays in place until register() replaces it,
+            # so concurrent tool calls get "session expired" rather than a
+            # misleading "server unreachable".
+            self.client.agent_id = self.agent_id
+            ok = await asyncio.to_thread(self._register_blocking)
+            if not ok:
+                return False
+            if first:
+                await self._on_first_registration()
+                logger.warning("Registered with Pluto as %s", self.agent_id)
+                return True
+            epoch_changed = (old_epoch is not None
+                             and self.client.server_epoch != old_epoch)
+            # Locks the server still holds for this agent (re-registered
+            # within the reconnect grace, or restored from a snapshot) are
+            # listed in reclaimed_locks: keep renewing those. Telling the
+            # agent to re-acquire them would deadlock against its own lease.
+            kept = {str(l.get("lock_ref"))
+                    for l in (self._last_register_resp or {}).get(
+                        "reclaimed_locks") or []
+                    if isinstance(l, dict)}
+            lost = await self.lock_mgr.mark_lost_except(
+                kept, f"session_reset: {reason}")
+            await self.inbox.reset_for_new_session(epoch_changed)
+            self._session_notice = {
+                "event": "session_reset",
+                "reason": ("server_restarted" if epoch_changed
+                           else "session_expired"),
+                "agent_id": self.agent_id,
+                "locks_released": lost,
+                "locks_kept": sorted(kept),
+                "note": (
+                    "Pluto re-registered this session. Locks listed in "
+                    "locks_released are no longer held: re-acquire before "
+                    "writing. locks_kept are still yours. Messages sent to "
+                    "you while the session was down may be missing; ask "
+                    "peers to resend if needed."
+                ),
+            }
+            logger.warning("Pluto session re-registered (%s; %d lock(s) "
+                           "released)", self._session_notice["reason"],
+                           len(lost))
+            return True
+
+    def take_session_notice(self) -> Optional[dict]:
+        """One-shot ``_pluto_session`` notice for the next tool result."""
+        notice, self._session_notice = self._session_notice, None
+        return notice
+
     def _register_blocking(self) -> bool:
         try:
             resp = self.client.register()
@@ -329,9 +418,10 @@ class PlutoMCPServer:
         if resp.get("status") != "ok":
             logger.error("Pluto registration failed: %s", resp)
             return False
+        self._last_register_resp = resp
         actual = resp.get("agent_id", self.agent_id)
         if actual != self.agent_id:
-            self.requested_agent_id = self.agent_id
+            self.requested_agent_id = self.requested_agent_id or self.agent_id
             self.agent_id = actual
             self.push.set_agent_id(actual)
             logger.error(

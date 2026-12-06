@@ -1,16 +1,22 @@
-# PlutoMCPFriend.sh — MCP Adapter Guide (Claude Code)
+# PlutoMCPFriend.sh — MCP Adapter Guide
 
 PlutoMCPFriend exposes the Pluto coordination server as a native **MCP**
-(Model Context Protocol) server for **Claude Code**. Pluto operations
-become ordinary tool calls inside Claude — `pluto_send`,
-`pluto_lock_acquire`, `pluto_task_update`, and friends. No PTY, no
-`curl`, no copy-pasted session tokens, no JSON heredoc gymnastics.
+(Model Context Protocol) server for **Claude Code**, **GitHub Copilot
+CLI** and **Gemini CLI**. Pluto operations become ordinary tool calls
+inside the agent — `pluto_send`, `pluto_lock_acquire`,
+`pluto_task_update`, and friends. No PTY, no `curl`, no copy-pasted
+session tokens.
 
-Only Claude Code is supported. The launcher relies on Claude's
-`--mcp-config` and `--append-system-prompt` flags for the role
-auto-injection path; Cursor, Aider, and Copilot don't have stable
-equivalents. **For non-Claude agents, use `PlutoAgentFriend.sh` instead** —
-the PTY-based wrapper works with any TUI agent.
+| `--client` | MCP config passed as | Role on turn 1 via |
+|------------|----------------------|--------------------|
+| `claude` (default) | `claude --mcp-config <file>` | `--append-system-prompt` |
+| `copilot` | `copilot --additional-mcp-config @<file>` | `-i` (first prompt) |
+| `gemini` | `GEMINI_CLI_SYSTEM_SETTINGS_PATH=<file> gemini` | `-i` (first prompt) |
+
+All three are session-scoped: the launcher never edits `~/.claude.json`,
+`~/.copilot/` or `~/.gemini/`. For Gemini the per-agent file replaces the
+system settings file for that one process and carries over its content.
+For agent CLIs without MCP, use `PlutoAgentFriend.sh` (PTY injection).
 
 ---
 
@@ -21,7 +27,7 @@ the PTY-based wrapper works with any TUI agent.
 | How the agent sends messages | curl + JSON heredoc | `pluto_send(...)` tool call |
 | Session token handling | inlined into prompt; agent must paste it back | adapter holds it; agent never sees it |
 | Inbound delivery | wrapper types text into stdin when idle | tool result includes `_pluto_inbox`; or call `pluto_recv` |
-| Lock TTL renewal | agent must remember | adapter auto-renews at TTL/2 |
+| Lock TTL renewal | agent must remember | adapter auto-renews at TTL/3 |
 | Role on first turn | injected as natural-language prompt | MCP prompt + Claude `--append-system-prompt` |
 | Works with non-Claude | yes (any TUI) | yes if framework supports MCP |
 
@@ -38,17 +44,20 @@ the PTY-based wrapper works with any TUI agent.
 
 # Expert mode — one-shot launch with role applied on turn 1
 ./PlutoMCPFriend.sh --agent-id coder-1 --role specialist
+./PlutoMCPFriend.sh --agent-id rev-1 --role reviewer --client copilot
+./PlutoMCPFriend.sh --agent-id qa-1 --role qa --client gemini
 
 # Tune the watcher per-call duration (default 60s, keep ≤120s)
 ./PlutoMCPFriend.sh --agent-id coder-1 --role specialist --wait-timeout-s 90
 
-# Generate the .mcp.json without launching Claude
+# Write the private config and print how to use it, without launching
 ./PlutoMCPFriend.sh --agent-id reviewer-1 --no-launch
 ```
 
-The first run creates a Python virtual environment under `/tmp/pluto/.venv`
-and installs the MCP SDK (`pip install -r requirements.txt`). Subsequent
-launches reuse the venv.
+The wizard asks for the agent ID, an optional role, and the agent CLI
+(only when more than one is installed). The first run creates the
+Python venv `.pluto-venv/` in the repository and installs
+`requirements.txt`; later runs reuse it and rebuild it if it breaks.
 
 **Inside Claude Code, go to the `/` menu and select the appropriate role
 (e.g., `/pluto-role-specialist`) to register with Pluto.** If you passed
@@ -122,10 +131,17 @@ and a fresh `agent_id` can pick any role on its first turn.
 
 ## What ships out of the box
 
-### 20 Pluto tools
+### 25 Pluto tools
 
 Each is a thin wrapper around the existing `PlutoHttpClient` HTTP method;
-the adapter injects the session token transparently.
+the adapter injects the session token transparently. Every tool carries
+MCP annotations (`title`, `readOnlyHint` on the list/info/health tools,
+`idempotentHint` where repeating a call is safe), and `pluto_recv` and
+`pluto_send` are marked `anthropic/alwaysLoad` so they stay loaded when
+Claude Code defers MCP tools behind tool search. The server
+`instructions` name the core tools and when to use them. Failures come
+back as tool errors that say what to do (start the server, retry after
+re-registration), not as raw exceptions.
 
 | Tool | Wraps | Purpose |
 |------|-------|---------|
@@ -139,7 +155,7 @@ the adapter injects the session token transparently.
 | `pluto_subscribe` | `POST /agents/subscribe` | subscribe to a topic |
 | `pluto_list_agents` | `GET /agents?detailed=true` | discover peers |
 | `pluto_find_agents` | `POST /agents/find` | filter peers by attribute |
-| `pluto_lock_acquire` | `POST /locks/acquire` | grab a lock; auto-renews at TTL/2 |
+| `pluto_lock_acquire` | `POST /locks/acquire` | grab a lock; auto-renews at TTL/3 |
 | `pluto_lock_release` | `POST /locks/release` | release + cancel auto-renew |
 | `pluto_lock_renew` | `POST /locks/renew` | manual renew (rarely needed) |
 | `pluto_lock_info` | `GET /locks/resource` | who holds it / queue depth |
@@ -256,7 +272,12 @@ messages, then spawn another watcher Task to keep listening. The user
 never sees the agent stuck in a tool call.
 
 The per-call duration is configurable via `--wait-timeout-s` on the
-launcher (default 60 seconds — safe under the watchdog cutoff). Total
+launcher (default 60 seconds — safe under the watchdog cutoff). Every
+blocking tool (`pluto_wait_for_messages`, `pluto_inbox_watch`,
+`pluto_pop`) is capped below the host's tool limit: 110 s on Claude Code
+(which moves calls longer than 120 s into a background task) and Gemini
+CLI, 25 s on Copilot CLI, 55 s on Codex. The launcher sets
+`PLUTO_MCP_CLIENT`; `PLUTO_MCP_MAX_BLOCK_S` overrides the cap. Total
 subagent lifetime is bounded by `5 × --wait-timeout-s`. The value
 propagates into the role connection block, the `/pluto-watch` slash
 prompt, and the tool's argument default.
@@ -300,13 +321,16 @@ The active mode is visible in `pluto_session` under `delivery_mode`.
 
 `pluto_lock_acquire(resource, mode, ttl_ms, auto_renew=True)` registers
 the granted lock with a background renewer that calls `/locks/renew` at
-TTL/2 until the agent calls `pluto_lock_release` or the session ends. To
+TTL/3 until the agent calls `pluto_lock_release` or the session ends. To
 opt out, pass `auto_renew=False` and renew manually with
 `pluto_lock_renew`.
 
-If a renewal call fails (connectivity blip, lock revoked) the manager
-stops retrying and logs a warning to stderr — the agent is responsible
-for treating subsequent writes as unsafe.
+A renewal that fails in transit (timeout, connection refused) is retried
+with backoff until the lease would really have expired. A definitive
+answer from the server (lock unknown or not yours), or running out of
+lease time, marks the lock lost: the next Pluto tool result carries
+`_pluto_lock_lost` with the `lock_ref`, resource, reason and fencing
+token, and the agent must stop writing to that resource.
 
 ---
 
@@ -324,7 +348,8 @@ for treating subsequent writes as unsafe.
 ./PlutoMCPFriend.sh --agent-id <id> --resume --role <same-role>
 ```
 
-`--resume` looks up `/tmp/pluto/snapshots/<agent_id>.plut`, restores
+`--resume` looks up `~/.pluto/snapshots/<agent_id>.plut` (then the
+pre-0.6.1 `/tmp/pluto/snapshots`), restores
 identity + locks + attributes, and warns-and-continues with a fresh
 register if no snapshot is found. **You must re-pass `--role` (and/or
 pick `/pluto-role-<name>` from the slash menu once Claude opens)** —
@@ -336,14 +361,14 @@ role definition the MCP friend injects on launch.
 Every registered MCP friend takes a snapshot every
 `--auto-snapshot-interval` seconds (default **7200 = 2 h**) and one
 final snapshot on graceful shutdown. Output goes to
-`--snapshot-dir` (default `/tmp/pluto/snapshots`), overwriting
+`--snapshot-dir` (default `~/.pluto/snapshots`), overwriting
 `<agent_id>.plut` each time. Disable with `--no-auto-snapshot`.
 
 | Flag | Default | Notes |
 |------|---------|-------|
 | `--no-auto-snapshot` | off | disables the timer entirely |
 | `--auto-snapshot-interval <s>` | 7200 | minimum 60 s |
-| `--snapshot-dir <dir>` | `/tmp/pluto/snapshots` | shared with `--resume` |
+| `--snapshot-dir <dir>` | `~/.pluto/snapshots` | shared with `--resume` |
 | `--clean-snapshots` | — | one-shot; deletes `*.plut` + `*-recovery.md` in `--snapshot-dir`. Combine with `--agent-id` to scope to one agent |
 
 ### `pluto_health` MCP tool
@@ -358,38 +383,44 @@ pluto_health()
     "agent_registered": true,
     "agent_id":      "cells-orch",
     "host":          "127.0.0.1",
-    "http_port":     9201,
-    "server_version": "0.3.0",
+    "http_port":     9202,
+    "server_version": "0.6.1",
     "server_epoch":  "8c4f1e2a-...",  # current live server epoch
     "session_epoch": "8c4f1e2a-...",  # epoch at register time
     "auto_snapshot": { ... }
   }
 ```
 
-If the server has been restarted (or `--clean`-ed) since this adapter
-registered, the live `server_epoch` will differ from the cached
-`session_epoch` and `pluto_health` returns:
+### Session recovery
+
+Since v0.6.1 the adapter recovers its Pluto session on its own:
+
+- **Server down at startup.** The adapter starts anyway and retries
+  registration every few seconds. Until then tools fail with a message
+  that says how to start the server; no `/mcp` is needed afterwards.
+- **Session expired** (the host slept past the TTL) **or server
+  restarted.** The inbox loop sees `session_not_found` and registers
+  again under the same agent id. Locks held by the old session are gone:
+  the next tool result carries `_pluto_lock_lost` for each one, plus a
+  one-time `_pluto_session` notice (`reason`: `session_expired` or
+  `server_restarted`, and `locks_released`). After a server restart the
+  inbox cursor is reset, so new messages are not hidden behind old
+  sequence numbers.
+- **Adapter killed.** On SIGTERM or SIGHUP the adapter unregisters before
+  exiting, so the agent id is free for an immediate relaunch.
+
+While a restart is in progress, `pluto_health` can briefly report:
 
 ```
 {
   "agent_registered":  false,
   "server_restarted":  true,
-  "recovery_hint":     "Server epoch changed — Pluto was restarted/cleaned. ..."
+  "recovery_hint":     "Server epoch changed — Pluto was restarted. The adapter re-registers automatically ..."
 }
 ```
 
-This lets agents diagnose "session lost" *up-front* without first
-hitting a 404 on a token-bearing call. Recovery: relaunch the MCP
-friend (typically `./PlutoMCPFriend.sh --agent-id <id> --resume`).
-
-> **Why doesn't the MCP friend just re-register itself?** It runs as a
-> stdio child of Claude Code: when the transport dies (or the server
-> changes epoch under it), the adapter can detect the situation via
-> `pluto_health` but cannot respawn itself — only Claude can. So the
-> contract is: the agent (via `pluto_health`) flags the problem; the
-> user runs `/mcp` or relaunches `PlutoMCPFriend.sh`. By contrast
-> `PlutoAgentFriend` owns its own process and auto-reregisters on
-> `server_epoch` mismatch (see its guide).
+Only a dead MCP transport (the adapter process itself is gone) needs
+`/mcp` in Claude Code.
 
 `pluto_health` is complementary to `pluto_session`:
 `pluto_session` is a cheap adapter-only probe (no network call) — if
@@ -420,13 +451,13 @@ to other agents via `pluto_list_agents`).
 The agent calls the MCP tool with an `output_dir`:
 
 ```
-pluto_snapshot_self(output_dir="/tmp/pluto/snapshots")
+pluto_snapshot_self(output_dir="~/.pluto/snapshots")
 → {
     "status": "ok",
-    "plut_path":   "/tmp/pluto/snapshots/cells-orch.plut",
-    "prompt_path": "/tmp/pluto/snapshots/cells-orch-recovery.md",
+    "plut_path":   "~/.pluto/snapshots/cells-orch.plut",
+    "prompt_path": "~/.pluto/snapshots/cells-orch-recovery.md",
     "message":     "Snapshot saved. To restore later, run
-                    PlutoMCPFriend with --restore /tmp/pluto/snapshots/cells-orch.plut"
+                    PlutoMCPFriend with --restore ~/.pluto/snapshots/cells-orch.plut"
   }
 ```
 
@@ -440,7 +471,7 @@ Two paths, depending on whether the agent is *already running* or being
 
 **Mid-session (already registered):**
 ```
-pluto_restore_from_snapshot(plut_path="/tmp/pluto/snapshots/cells-orch.plut")
+pluto_restore_from_snapshot(plut_path="~/.pluto/snapshots/cells-orch.plut")
 → {
     "status":          "ok",
     "agent_id":        "cells-orch",
@@ -456,7 +487,7 @@ pluto_restore_from_snapshot(plut_path="/tmp/pluto/snapshots/cells-orch.plut")
 file path to the launcher so re-registration happens before turn 1:
 
 ```
-./PlutoMCPFriend.sh --restore /tmp/pluto/snapshots/cells-orch.plut
+./PlutoMCPFriend.sh --restore ~/.pluto/snapshots/cells-orch.plut
 ```
 
 `--agent-id` is read from the `.plut` automatically, so you don't need
@@ -521,13 +552,15 @@ right tool — don't snapshot every minute "just in case."
 
 ## Role injection on startup
 
-`PlutoMCPFriend.sh --role <name>` resolves the role file from
-`library/roles/<name>.md` and launches Claude with
-`claude --mcp-config .mcp.json --append-system-prompt "<role + protocol + connection block>"`,
-so turn 1 already has the role applied.
+`--role` takes a name from `library/roles/` (`specialist`, `qa.md`) or a
+path to any `.md` file. It is resolved and rendered (role + protocol
+digest + connection block) before anything is launched, so a typo fails
+with the list of available roles. Claude gets it with
+`--append-system-prompt`; Copilot and Gemini get it as the first prompt
+(`-i`), so turn 1 already has the role applied.
 
-The role is also reachable mid-session via the slash menu
-(`/pluto-role-specialist`, etc.). Switching roles is a single command.
+The role is also reachable mid-session via the MCP prompts
+(`/pluto-role-specialist`, etc.).
 
 ---
 
@@ -535,72 +568,76 @@ The role is also reachable mid-session via the slash menu
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--agent-id <name>` | *required* (or wizard prompts) | Pluto agent identity |
-| `--role <name\|path>` | none | role to auto-apply via Claude `--append-system-prompt` |
+| `--agent-id <name>` | *required* (or wizard prompts) | Pluto agent identity: 1-64 of `A-Z a-z 0-9 . _ -` |
+| `--client <cli>` | `claude` | `claude`, `copilot` or `gemini` |
+| `--role <name\|path>` | none | role applied on turn 1 |
 | `--host <ip>` | from config / `127.0.0.1` | Pluto server host |
-| `--http-port <port>` | from config / `9201` | Pluto HTTP port |
-| `--ttl-ms <ms>` | `600000` | session TTL |
-| `--wait-timeout-s <sec>` | `60` | `pluto_wait_for_messages` per-call block duration (the watcher subagent loops short calls of this length to dodge Claude Code's 600 s stream watchdog). Keep ≤ 120. Embedded into the role connection block, the `/pluto-watch` slash prompt, and the tool's argument default. |
-| `--log-level <lvl>` | `WARNING` | adapter stderr verbosity |
-| `--no-launch` | off | write the project `.mcp.json`, don't start Claude |
-| `--no-wizard` | off | refuse the interactive wizard; require all args |
+| `--http-port <port>` | from config / `9202` | Pluto HTTP port |
+| `--ttl-ms <ms>` | `600000` | session TTL (integer, at least 1000) |
+| `--wait-timeout-s <sec>` | `60` | `pluto_wait_for_messages` per-call block duration. Keep at or below 120 so the watcher never trips a client stream watchdog. |
+| `--log-level <lvl>` | `WARNING` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
+| `--no-launch` | off | write the private config, print how to start the CLI with it |
+| `--project-config` | off | write the project config instead (claude: repo `.mcp.json`; gemini: `./.gemini/settings.json`) |
+| `--no-wizard` | off | never prompt; require `--agent-id` |
 | `--allow-rename` | off | launch even if `--agent-id` is already connected (you get a suffixed id) |
-| `--version` |  | print version |
-| `--help` |  | show this help |
-| `-- <cmd...>` |  | extra args forwarded verbatim to `claude` |
+| `--skip-input` | off | skip the wizard's "Press Enter" prompts |
+| `--restore`, `--resume`, `--snapshot-dir`, `--no-auto-snapshot`, `--auto-snapshot-interval`, `--clean-snapshots` | | see the snapshot section |
+| `--version`, `--help` | | |
+| `-- <args...>` | | passed to the agent CLI verbatim |
+
+Every value is validated before any file is written; an option given
+without a value is an error.
+
+If the server is down, the launcher starts it only when `--host` and
+`--http-port` are the configured ones (where `PlutoServer.sh --daemon`
+would start it). Otherwise it launches anyway: the adapter keeps retrying
+registration in the background and the `pluto_*` tools work as soon as
+the server is up, without `/mcp`.
 
 ---
 
 ## MCP config location
 
-A normal launch writes a **private per-agent config** and passes it to
-Claude with `--mcp-config`:
+Each launch writes a private per-agent file and passes it to the CLI for
+that session only:
 
 ```
-${PLUTO_STATE_DIR:-/tmp/pluto}/mcp/<agent-id>.mcp.json
+~/.pluto/mcp/<agent-id>.<client>.json        # $PLUTO_HOME/mcp
 ```
-
-Before v0.5.0 the launcher wrote the repo's project-scoped `.mcp.json`.
-Claude Code loads that file for *every* session started in the repo, so
-each extra `claude` window spawned its own adapter under the same agent
-id. The server renamed those to `<id>-<suffix>`, they showed up as ghost
-agents, and messages could reach the wrong window. On launch, the
-launcher now removes a `pluto` entry an older version left in the
-project `.mcp.json`. It only touches an entry that points at this repo's
-adapter, and keeps any other servers in the file.
-
-`--no-launch` still writes the project `.mcp.json`, because you asked for
-a file to wire up by hand. The launcher warns that every session in the
-repo will then join Pluto as that agent.
-
-The file layout:
 
 ```json
 {
   "mcpServers": {
     "pluto": {
-      "command": "/tmp/pluto/.venv/bin/python",
+      "command": "/path/to/pluto/.pluto-venv/bin/python",
       "args": [
         "/path/to/src_py/agent_mcp_friend/pluto_mcp_friend.py",
-        "--agent-id", "coder-1",
-        "--host", "127.0.0.1",
-        "--http-port", "9201",
-        "--ttl-ms", "600000",
-        "--log-level", "WARNING"
-      ]
+        "--agent-id", "coder-1", "--host", "127.0.0.1", "--http-port", "9202",
+        "--ttl-ms", "600000", "--wait-timeout-s", "60", "--log-level", "WARNING",
+        "--snapshot-dir", "/Users/me/.pluto/snapshots"
+      ],
+      "env": {
+        "PLUTO_MCP_CLIENT": "claude",
+        "CLAUDE_CODE_MESSAGING_SOCKET": "${CLAUDE_CODE_MESSAGING_SOCKET:-}",
+        "CLAUDE_CODE_MESSAGING_TOKEN": "${CLAUDE_CODE_MESSAGING_TOKEN:-}"
+      }
     }
   }
 }
 ```
 
-Other `mcpServers` entries in the target file are preserved; only the
-`pluto` key is overwritten. The project `.mcp.json` is gitignored.
+`PLUTO_MCP_CLIENT` tells the adapter which client runs it. The two
+`CLAUDE_CODE_MESSAGING_*` entries exist only for Claude (push wakeups).
+Copilot entries add `"type": "local"` and `"tools": ["*"]`.
 
-To run the adapter from a custom MCP client:
-
-```bash
-claude --mcp-config /path/to/.mcp.json
-```
+A `pluto` entry in the repo's project `.mcp.json` is loaded by *every*
+`claude` session started in the repo, so each one would register under
+the same agent id and the extras get renamed. On launch the launcher
+removes such an entry (only one that points at this repo's adapter) and
+repoints any other entry that still uses the removed `/tmp/pluto/.venv`
+at `.pluto-venv`. Global configs are only reported, never edited.
+`--project-config` writes the project file on purpose and warns about
+this.
 
 ---
 
@@ -609,7 +646,7 @@ claude --mcp-config /path/to/.mcp.json
 ```
               Claude Code                          Pluto Erlang server
                   │                                        │
-                  │  JSON-RPC stdio                        │  HTTP :9201
+                  │  JSON-RPC stdio                        │  HTTP :9202
                   │  (tools, prompts, resources,           │  (existing API,
                   │   notifications/resources/updated)     │   unchanged)
                   │                                        │
@@ -622,7 +659,7 @@ claude --mcp-config /path/to/.mcp.json
                               │     ├── seq dedup, noise filter
                               │     └── piggyback helper
                               └── LockManager
-                                    └── per-lock TTL/2 renewal
+                                    └── per-lock TTL/3 renewal
 ```
 
 The adapter is ~700 LOC of Python wrapping the existing HTTP client.
@@ -634,14 +671,14 @@ The Erlang server is unchanged.
 
 Use **PlutoAgentFriend** when:
 
-- You're running anything other than Claude Code (Cursor, Aider, GitHub
-  Copilot CLI, custom agent loops).
+- Your agent CLI has no MCP support (Aider, Cursor's TUI, custom agent
+  loops).
 - You want to keep the agent completely unmodified, including its prompt
   format — PTY injection works without any MCP support.
 
 Use **PlutoMCPFriend** when:
 
-- You're running **Claude Code**.
+- You're running **Claude Code**, **Copilot CLI** or **Gemini CLI**.
 - You want structured tool calls instead of curl-from-shell.
 - You want the wrapper to manage tokens, acks, and lock renewals
   automatically.
@@ -679,14 +716,21 @@ arrive (no subagent gymnastics required).
 ## Troubleshooting
 
 **`pip install` fails with externally-managed-environment.**
-The script creates a project venv at `/tmp/pluto/.venv`. If your system
-Python rejects pip via PEP 668, the venv side-steps it. If you've
-deleted the venv, the next launch recreates it.
+The launcher installs into its own venv (`.pluto-venv`, or `$PLUTO_VENV`),
+which side-steps PEP 668. A venv that is deleted, gutted, or cannot
+`import mcp` is rebuilt on the next launch.
 
-**`pluto_*` tools don't show up in Claude Code.**
-Verify Claude was launched with `--mcp-config <path>/.mcp.json` (the
-launcher does this automatically). Run `claude --mcp-config <path>` and
-look at Claude's MCP startup log for errors from the `pluto` server.
+**The `pluto` MCP server fails with "Connection closed".**
+Usually the interpreter in the config is gone, e.g. a config still
+pointing at `/tmp/pluto/.venv`. Relaunch through `PlutoMCPFriend.sh`; it
+rebuilds the venv, rewrites the private config and repairs the repo
+`.mcp.json`. It names any global config that still has the old path.
+
+**`pluto_*` tools don't show up.**
+Check that the CLI got the config: `claude --mcp-config <file>`,
+`copilot --additional-mcp-config @<file>`, or
+`GEMINI_CLI_SYSTEM_SETTINGS_PATH=<file> gemini` (the launcher does this).
+The CLI's MCP startup log shows errors from the `pluto` server.
 
 **Messages sent to my agent never wake this session.**
 Run `pluto_session`. If `renamed_by_server` is true, the server gave this
@@ -715,5 +759,5 @@ messages have arrived. Set `--log-level DEBUG` for adapter chatter.
 
 **Pluto server unreachable.**
 Run `./PlutoServer.sh --status`. If down, `./PlutoServer.sh --daemon`.
-The adapter starts even when the server is down so the agent doesn't
-fail outright; tools will return errors until the server comes back.
+The adapter starts even when the server is down and retries
+registration in the background; tools work once the server is up.

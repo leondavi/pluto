@@ -42,7 +42,9 @@ class TestSubagentGeneration(unittest.TestCase):
             head = md.split("---")[1]
             self.assertIn(f"name: pluto-{role}", head)
             self.assertIn("description: ", head)
-            self.assertIn("mcp__pluto", head)
+            # Bare `mcp__pluto` grants no tools in a subagent `tools`
+            # field; the server wildcard needs the trailing `__*`.
+            self.assertRegex(head, r"tools: .*mcp__pluto__\*")
             # Checked-in variant inherits the session's server.
             self.assertNotIn("mcpServers", head)
 
@@ -50,6 +52,7 @@ class TestSubagentGeneration(unittest.TestCase):
         md = build_subagent_md("reviewer")
         self.assertIn("NEVER call `pluto_recv` or `pluto_pop`", md)
         self.assertIn("drain=false", md)
+        self.assertIn("relayed_inbox", md)
 
     def test_protocol_reference_replaced_with_digest(self):
         md = build_subagent_md("specialist")

@@ -31,13 +31,15 @@ from agent_mcp_friend.prompts import (
 
 # Tool grants per role, mirroring each role file's Hard Constraints:
 # the reviewer may make trivial locked edits but not create files; QA
-# runs tests but does not edit.
+# runs tests but does not edit. In a subagent ``tools`` field a server's
+# tools are granted with ``mcp__<server>__*``: a bare ``mcp__pluto``
+# matches none of them (Claude Code sub-agents docs).
 _ROLE_TOOLS = {
-    "specialist": "Read, Glob, Grep, Edit, Write, Bash, mcp__pluto",
-    "reviewer": "Read, Glob, Grep, Edit, Bash, mcp__pluto",
-    "qa": "Read, Glob, Grep, Bash, mcp__pluto",
+    "specialist": "Read, Glob, Grep, Edit, Write, Bash, mcp__pluto__*",
+    "reviewer": "Read, Glob, Grep, Edit, Bash, mcp__pluto__*",
+    "qa": "Read, Glob, Grep, Bash, mcp__pluto__*",
 }
-_DEFAULT_TOOLS = "Read, Glob, Grep, Bash, mcp__pluto"
+_DEFAULT_TOOLS = "Read, Glob, Grep, Bash, mcp__pluto__*"
 
 _ROLE_DESCRIPTIONS = {
     "specialist": (
@@ -81,6 +83,10 @@ identity and inbox:
 - Return your work product (the `review` / `qa_result` / `task_result`
   JSON) as your final message to the parent — the parent owns delivery
   and inbox handling.
+- Any Pluto tool result may carry `_pluto_inbox` (messages for the
+  parent, already removed from its inbox). Copy every such message you
+  did not act on verbatim into a `relayed_inbox` list in your final
+  message, or the parent never sees it.
 """
 
 
@@ -91,7 +97,7 @@ def build_subagent_md(
     own_identity: bool = False,
     python_bin: str | None = None,
     host: str = "127.0.0.1",
-    http_port: int = 9201,
+    http_port: int = 9202,
 ) -> str:
     """Render the full ``pluto-<role>.md`` subagent definition."""
     roles = roles_dir or default_roles_dir()
@@ -161,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--python-bin", default=None)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--http-port", type=int, default=9201)
+    parser.add_argument("--http-port", type=int, default=9202)
     parser.add_argument(
         "--check", action="store_true",
         help="compare against existing files instead of writing; exit 1 "

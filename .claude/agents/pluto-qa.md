@@ -1,7 +1,7 @@
 ---
 name: pluto-qa
 description: Pluto-coordinated QA runner. Use to execute the test suite for completed tasks and produce a protocol `qa_result`.
-tools: Read, Glob, Grep, Bash, mcp__pluto
+tools: Read, Glob, Grep, Bash, mcp__pluto__*
 ---
 
 # Role: QA / Tester
@@ -98,6 +98,10 @@ identity and inbox:
 - Return your work product (the `review` / `qa_result` / `task_result`
   JSON) as your final message to the parent — the parent owns delivery
   and inbox handling.
+- Any Pluto tool result may carry `_pluto_inbox` (messages for the
+  parent, already removed from its inbox). Copy every such message you
+  did not act on verbatim into a `relayed_inbox` list in your final
+  message, or the parent never sees it.
 
 ---
 

@@ -9,4 +9,4 @@
 # src_py/agent_mcp_friend/ (the MCP server adapter for Claude Code,
 # Cursor, Aider, etc.).
 
-mcp>=1.27,<2
+mcp>=1.30,<2

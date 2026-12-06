@@ -337,7 +337,7 @@ def connect() -> PlutoJobsClient:
     agent = os.environ.get(CLI_AGENT_ENV)
     http = PlutoHttpClient(
         host=os.environ.get(CLI_HOST_ENV) or cfg.get("host_ip", "127.0.0.1"),
-        http_port=int(os.environ.get(CLI_PORT_ENV) or cfg.get("host_http_port", 9201)),
+        http_port=int(os.environ.get(CLI_PORT_ENV) or cfg.get("host_http_port", 9202)),
         agent_id=agent or "user")
     jobs = PlutoJobsClient(http, as_user=not agent)
     if not agent:

@@ -23,6 +23,7 @@ from typing import Any
 
 from pluto_jobs_def import JOB_EVENTS
 from pluto_client import PlutoError, PlutoHttpClient
+from pluto_sdk.errors import SessionLostError
 
 logger = logging.getLogger("pluto_mcp_friend.inbox")
 
@@ -182,6 +183,14 @@ class InboxManager:
         # next pluto_pop) without surprise bulk drains via piggyback on
         # unrelated Pluto tool calls.
         self._delivery_mode: str = "batch"
+        # Optional coroutine ``recover(reason) -> bool`` supplied by the
+        # server: (re-)registers the Pluto session. Called when there is
+        # no session yet (server was down at startup) or when the server
+        # rejects the token (session expired / server restarted). Without
+        # it the loop falls back to the old give-up behaviour.
+        self._recover = None
+        self._session_resets: int = 0
+        self._on_session_reset: list = []  # sync callbacks
 
     # ── Task-event relevance ──────────────────────────────────────────────
 
@@ -265,6 +274,45 @@ class InboxManager:
     @property
     def delivery_mode(self) -> str:
         return self._delivery_mode
+
+    def set_session_recovery(self, recover) -> None:
+        """Attach ``async recover(reason: str) -> bool`` (see ``_run``)."""
+        self._recover = recover
+
+    def on_session_reset(self, callback) -> None:
+        """Register a sync ``callback()`` run after every re-registration
+        (state keyed by the old session, e.g. pending wait_refs, is void)."""
+        self._on_session_reset.append(callback)
+
+    async def reset_for_new_session(self, epoch_changed: bool) -> None:
+        """Re-align delivery state after the session was re-registered.
+
+        If the server restarted (new epoch) its seq counter starts again
+        from 1, so the old ack cursor would hide every new message and
+        the old buffered seqs would make the safe ack cursor delete
+        undelivered ones. Messages already buffered stay deliverable;
+        they just stop taking part in ack-cursor math.
+        """
+        for cb in self._on_session_reset:
+            try:
+                cb()
+            except Exception as exc:
+                logger.debug("session-reset callback failed: %s", exc)
+        async with self._lock:
+            self._session_resets += 1
+            self._ack_retry_needed = False
+            self._consecutive_session_lost = 0
+            self._unrecoverable = False
+            self._unrecoverable_reason = None
+            if not epoch_changed:
+                return
+            for m in self._buffered:
+                if "seq_token" in m:
+                    m["prev_seq_token"] = m.pop("seq_token")
+            self._last_acked_seq = 0
+            self._max_seen_seq = 0
+            self._seen_seqs = set()
+            self._landed_at.clear()
 
     def on_new_message(self, callback) -> None:
         """Register a coroutine ``callback(messages: list[dict])`` invoked
@@ -418,18 +466,18 @@ class InboxManager:
             messages: list[dict] = []
             async with self._lock:
                 if self._buffered:
-                    if drain:
-                        messages = list(self._buffered)
-                        self._buffered.clear()
-                    else:
-                        # Peek-mode: snapshot without popping. Leave the
-                        # event set — only the actual drain path clears it.
+                    if not drain:
+                        # Peek-mode: snapshot without popping.
                         return _slim_all(self._buffered)
-                elif drain:
-                    # Buffer empty — clear the event under the lock so
-                    # _absorb can't fire it between our check and our wait
-                    # (both code paths acquire _lock).
-                    self._new_message_event.clear()
+                    messages = list(self._buffered)
+                    self._buffered.clear()
+                # The buffer is empty now (drained, or was already). Clear
+                # the edge under the lock so _absorb can't fire it between
+                # this check and the wait below. This MUST happen in peek
+                # mode too: a stale set event makes Event.wait() return
+                # without suspending, and the loop then spins the event
+                # loop for the whole slice (no tool calls, no lock renewal).
+                self._new_message_event.clear()
             if messages:
                 self._push_drained()
                 self._record_drain_latency(messages)
@@ -647,6 +695,12 @@ class InboxManager:
         report; failures land in ``_last_peek_error`` for diagnostics.
         """
         while not self._stop_event.is_set():
+            if not self._client.token and self._recover is not None:
+                # Not registered (server was down at startup, or a
+                # previous recovery attempt failed): keep trying.
+                if not await self._try_recover("not_registered"):
+                    await self._sleep_or_stop(self.SESSION_RETRY_BACKOFF_S)
+                    continue
             self._peek_attempts += 1
             ok = False
             msgs: list[dict] = []
@@ -667,6 +721,22 @@ class InboxManager:
                         )
                     except Exception as nx:
                         logger.debug("notifier.watcher_error failed: %s", nx)
+            except SessionLostError as exc:
+                self._last_peek_error = str(exc)
+                self._consecutive_session_lost += 1
+                logger.warning("Pluto session lost (#%d): %s",
+                               self._consecutive_session_lost, exc)
+                if self._recover is not None:
+                    if await self._try_recover(exc.reason):
+                        # Brief pause: two adapters sharing an id under the
+                        # takeover policy would otherwise evict each other
+                        # in a tight loop.
+                        await self._sleep_or_stop(self.PEEK_INTERVAL_S)
+                        continue
+                elif (self._consecutive_session_lost
+                      >= self.SESSION_LOST_GIVE_UP_AFTER):
+                    await self._give_up(exc)
+                    return
             except PlutoError as exc:
                 self._last_peek_error = str(exc)
                 logger.warning("Pluto peek error: %s", exc)
@@ -682,25 +752,7 @@ class InboxManager:
                         self._consecutive_session_lost
                         >= self.SESSION_LOST_GIVE_UP_AFTER
                     ):
-                        reason = (
-                            f"session_lost x{self._consecutive_session_lost} "
-                            f"(last_error={exc}); PlutoMCPFriend does not "
-                            f"auto-re-register, restart with --resume"
-                        )
-                        self._unrecoverable = True
-                        self._unrecoverable_reason = reason
-                        logger.error(
-                            "Peek loop entering unrecoverable state: %s", reason,
-                        )
-                        if self._notifier is not None:
-                            try:
-                                await self._notifier.watcher_error(
-                                    watcher_id="peek_loop", error=reason,
-                                )
-                            except Exception as nx:
-                                logger.debug(
-                                    "notifier.watcher_error failed: %s", nx,
-                                )
+                        await self._give_up(exc)
                         return
                 else:
                     logger.warning("Pluto peek error: %s", exc)
@@ -807,6 +859,33 @@ class InboxManager:
                 except Exception as exc:
                     logger.debug("on_new_message callback failed: %s", exc)
 
+    async def _try_recover(self, reason: str) -> bool:
+        try:
+            ok = bool(await self._recover(reason))
+        except Exception as exc:  # recovery must never kill the loop
+            logger.warning("Pluto session recovery failed: %s", exc)
+            ok = False
+        if not ok:
+            self._last_peek_error = f"re-register failed ({reason})"
+        return ok
+
+    async def _give_up(self, exc: BaseException) -> None:
+        """Terminal state when no recovery hook is attached."""
+        reason = (
+            f"session_lost x{self._consecutive_session_lost} "
+            f"(last_error={exc}); restart the adapter (/mcp) to re-register"
+        )
+        self._unrecoverable = True
+        self._unrecoverable_reason = reason
+        logger.error("Peek loop entering unrecoverable state: %s", reason)
+        if self._notifier is not None:
+            try:
+                await self._notifier.watcher_error(
+                    watcher_id="peek_loop", error=reason,
+                )
+            except Exception as nx:
+                logger.debug("notifier.watcher_error failed: %s", nx)
+
     def _record_drain_latency(self, messages: list[dict]) -> None:
         """Drain-latency telemetry: time from _absorb landing a message
         to the drain path handing it to the agent. Reported to the
@@ -829,8 +908,10 @@ class InboxManager:
         with messages still buffered the cursor stops just below the
         undelivered head; with an empty buffer everything seen so far is
         settled. Callers must hold ``self._lock``."""
-        if self._buffered:
-            return int(self._buffered[0]["seq_token"]) - 1
+        seqs = [int(m["seq_token"]) for m in self._buffered
+                if "seq_token" in m]
+        if seqs:
+            return min(seqs) - 1
         return self._max_seen_seq
 
     async def _maybe_ack(self) -> None:

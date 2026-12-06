@@ -16,7 +16,7 @@ Usage (typical, via .mcp.json)::
             "/path/to/src_py/agent_mcp_friend/pluto_mcp_friend.py",
             "--agent-id", "coder-1",
             "--host", "localhost",
-            "--http-port", "9201"
+            "--http-port", "9202"
           ]
         }
       }
@@ -26,8 +26,10 @@ Usage (typical, via .mcp.json)::
 from __future__ import annotations
 
 import argparse
+import atexit
 import logging
 import os
+import signal
 import sys
 
 # Allow running as a script:  python3 pluto_mcp_friend.py
@@ -66,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--http-port", type=int, default=None,
-        help="Pluto HTTP port (default: from config / 9201).",
+        help="Pluto HTTP port (default: from config / 9202).",
     )
     parser.add_argument(
         "--ttl-ms", type=int, default=600_000,
@@ -192,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     config = load_pluto_config()
     server_cfg = config.get("pluto_server", {})
     host = args.host or server_cfg.get("host_ip", "127.0.0.1")
-    http_port = args.http_port or server_cfg.get("host_http_port", 9201)
+    http_port = args.http_port or server_cfg.get("host_http_port", 9202)
 
     server = PlutoMCPServer(
         agent_id=args.agent_id,
@@ -207,11 +209,69 @@ def main(argv: list[str] | None = None) -> int:
         auto_snapshot_enabled=not args.no_auto_snapshot,
         auto_snapshot_interval_s=args.auto_snapshot_interval,
     )
+    _install_shutdown_handlers(server)
     try:
         server.run()
     except KeyboardInterrupt:
         return 130
     return 0
+
+
+def _unregister_now(server: PlutoMCPServer, timeout: float = 2.0) -> None:
+    """Best-effort synchronous unregister on a fresh connection.
+
+    Uses its own socket rather than the client's pool: this can run from
+    a signal handler, while a worker thread may hold a pooled connection.
+    """
+    import http.client
+    import json
+
+    client = server.client
+    token = client.token
+    if not token:
+        return
+    client.token = None
+    try:
+        conn = http.client.HTTPConnection(client.host, client.http_port,
+                                          timeout=timeout)
+        conn.request("POST", "/agents/unregister",
+                     body=json.dumps({"token": token}),
+                     headers={"Content-Type": "application/json"})
+        conn.getresponse().read()
+        conn.close()
+    except Exception:
+        pass
+
+
+def _install_shutdown_handlers(server: PlutoMCPServer) -> None:
+    """Unregister from Pluto when the host kills the adapter.
+
+    Hosts stop stdio MCP servers with SIGTERM (or SIGHUP when the
+    terminal closes). Without a handler the process dies without
+    unregistering, and the agent id stays taken on the server until the
+    session TTL runs out, so a relaunch gets renamed. A graceful unwind
+    is not possible here: the MCP stdio reader thread is blocked on
+    stdin and interpreter shutdown would wait for it forever. So the
+    handler unregisters directly and exits. The server releases the
+    session's locks on unregister.
+    """
+    def _terminate(signum, _frame):
+        # No logging.shutdown(): it takes handler locks a worker thread
+        # may hold, and the process must not hang on its way out.
+        _unregister_now(server)
+        os._exit(128 + signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _terminate)
+            except (ValueError, OSError):  # not main thread / unsupported
+                pass
+
+    # Normal exits (stdin closed) unregister in the lifespan teardown;
+    # this covers paths where that teardown did not get to run.
+    atexit.register(_unregister_now, server)
 
 
 if __name__ == "__main__":

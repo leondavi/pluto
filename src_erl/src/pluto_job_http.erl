@@ -37,7 +37,8 @@ handle(_, _, _, _, _) -> {405, err(<<"method_not_allowed">>)}.
 %% manage links, prune, act as the user, or speak for another agent.
 permitted(owner, _, _) -> ok;
 permitted({agent, A}, Op, R) ->
-    Owner = [<<"link_create">>, <<"link_list">>, <<"link_revoke">>, <<"prune">>,
+    Owner = [<<"link_create">>, <<"link_list">>, <<"link_revoke">>,
+             <<"member_revoke">>, <<"prune">>,
              <<"history">>, <<"stats">>],
     case {lists:member(Op, Owner), opt(<<"as_user">>, R, false), opt(<<"agent_id">>, R)} of
         {true, _, _}  -> {error, <<"not_allowed_for_agent_key">>};
@@ -164,6 +165,7 @@ op(<<"prune">>, R) ->
 op(<<"link_create">>, R) -> pluto_job_invite:create(R);
 op(<<"link_list">>, _)   -> pluto_job_invite:list();
 op(<<"link_revoke">>, R) -> pluto_job_invite:revoke(opt(<<"id">>, R));
+op(<<"member_revoke">>, R) -> pluto_job_invite:revoke_member(opt(<<"agent">>, R));
 op(_, _) -> {error, <<"no_such_operation">>}.
 
 job(R) ->

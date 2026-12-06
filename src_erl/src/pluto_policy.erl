@@ -11,7 +11,7 @@
 -include("pluto.hrl").
 
 %% API
--export([check_auth/2, check_acl/3]).
+-export([check_auth/2, check_acl/3, check_admin/1, token_equals/2]).
 
 %%====================================================================
 %% API
@@ -29,7 +29,7 @@ check_auth(AgentId, Token) ->
         Tokens when is_map(Tokens) ->
             case maps:find(AgentId, Tokens) of
                 {ok, Expected} ->
-                    case Token =:= Expected of
+                    case token_equals(Token, Expected) of
                         true  -> ok;
                         false -> {error, unauthorized}
                     end;
@@ -37,7 +37,7 @@ check_auth(AgentId, Token) ->
                     %% Agent not in token map — check wildcard
                     case maps:find(<<"*">>, Tokens) of
                         {ok, Expected} ->
-                            case Token =:= Expected of
+                            case token_equals(Token, Expected) of
                                 true  -> ok;
                                 false -> {error, unauthorized}
                             end;
@@ -47,6 +47,39 @@ check_auth(AgentId, Token) ->
                     end
             end
     end.
+
+%% @doc Admin operations: allowed when no admin_token is configured
+%% (local default), otherwise only with the matching token.
+-spec check_admin(term()) -> ok | {error, unauthorized}.
+check_admin(Provided) ->
+    case pluto_config:get(admin_token, undefined) of
+        undefined -> ok;
+        Expected ->
+            case token_equals(Provided, Expected) of
+                true  -> ok;
+                false -> {error, unauthorized}
+            end
+    end.
+
+%% @doc Constant-time token comparison (strings or binaries).
+-spec token_equals(term(), term()) -> boolean().
+token_equals(A, B) ->
+    case {to_token(A), to_token(B)} of
+        {X, Y} when is_binary(X), is_binary(Y), X =/= <<>>,
+                    byte_size(X) =:= byte_size(Y) ->
+            crypto:hash_equals(X, Y);
+        _ ->
+            false
+    end.
+
+to_token(B) when is_binary(B) -> B;
+to_token(L) when is_list(L) ->
+    try unicode:characters_to_binary(L) of
+        B when is_binary(B) -> B;
+        _ -> undefined
+    catch _:_ -> undefined
+    end;
+to_token(_) -> undefined.
 
 %% @doc Check ACL rules for a resource access request.
 %% Returns `ok` if access is permitted, `{error, unauthorized}` otherwise.

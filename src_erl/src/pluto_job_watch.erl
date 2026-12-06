@@ -213,6 +213,10 @@ handle_info({'EXIT', Port, _}, #state{port = Port} = S) ->
     {noreply, helper_died(false, S)};
 handle_info(_, S) -> {noreply, S}.
 
+%% Do not leave the Python helper running behind us.
+terminate(_, #state{port = Port}) when is_port(Port) ->
+    pluto_job_store:kill_port(Port),
+    ok;
 terminate(_, _) -> ok.
 
 %% One job's refusal does not hide the others' success.

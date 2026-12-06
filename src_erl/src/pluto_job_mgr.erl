@@ -117,6 +117,7 @@ init([]) ->
             false -> #state{}
         end,
     erlang:send_after(?JOB_TICK_MS, self(), tick),
+    erlang:send_after(?JOB_PRUNE_FIRST_MS, self(), prune_tick),
     {ok, S}.
 
 handle_call(activate, _From, S) ->
@@ -124,9 +125,37 @@ handle_call(activate, _From, S) ->
     {reply, R, S1};
 handle_call(_Req, _From, #state{active = false} = S) ->
     {reply, {error, <<"smarttasks_inactive">>}, S};
-handle_call(Req, _From, S) ->
-    {Reply, S1} = guard(fun() -> handle(Req, S) end, S),
-    {reply, Reply, S1}.
+%% Slow work (the merge helper, killing orphans) runs in a worker that
+%% sends the result back; the manager keeps serving and ticking (job
+%% locks are renewed by the tick) and replies when the result arrives.
+handle_call({adopt, Staging, Agent, User}, From, S) ->
+    case guard(fun() -> {pluto_job_import:adopt_plan(Staging), S} end, S) of
+        {{merge, Dir} = Plan, S1} ->
+            Self = self(),
+            spawn(fun() ->
+                Merged = try pluto_job_import:adopt_merge(Dir, Staging)
+                         catch _:_ -> {error, <<"package_helper_failed">>}
+                         end,
+                Self ! {adopt_merged, From, Staging, Agent, User, Plan, Merged}
+            end),
+            {noreply, S1};
+        {fresh, S1} ->
+            {Reply, S2} = guard(fun() ->
+                {pluto_job_import:adopt_finish(Staging, Agent, User, fresh, none), S1}
+            end, S1),
+            {reply, Reply, S2};
+        {Error, S1} ->
+            {reply, Error, S1}
+    end;
+handle_call(Req, From, S) ->
+    case guard(fun() -> handle(Req, S) end, S) of
+        {{deferred, Kills, Res}, S1} ->
+            run_kills(From, opt(<<"request_id">>, element(3, Req), undefined),
+                      Kills, Res),
+            {noreply, S1};
+        {Reply, S1} ->
+            {reply, Reply, S1}
+    end.
 
 handle_cast(_, S) -> {noreply, S}.
 
@@ -142,6 +171,30 @@ handle_info({spawned, Id, Result}, S) ->
 handle_info({probed, Id, Runner, Child}, S) ->
     {_, S1} = guard(fun() -> {ok, probed(Id, Runner, Child, S)} end, S),
     {noreply, S1};
+handle_info({adopt_merged, From, Staging, Agent, User, Plan, Merged}, S) ->
+    {Reply, S1} = guard(fun() ->
+        {pluto_job_import:adopt_finish(Staging, Agent, User, Plan, Merged), S}
+    end, S),
+    gen_server:reply(From, Reply),
+    {noreply, S1};
+handle_info({kills_done, From, Rid, Res}, S) ->
+    {Reply, S1} = case Rid of
+                      undefined -> {control_reply(Res), S};
+                      _         -> remember(Rid, control_reply(Res), S)
+                  end,
+    gen_server:reply(From, Reply),
+    {noreply, S1};
+handle_info(prune_tick, S) ->
+    erlang:send_after(?JOB_PRUNE_EVERY_MS, self(), prune_tick),
+    case {S#state.active, pluto_config:get(smarttasks_retention_ms, ?JOB_RETENTION_MS)} of
+        {true, Ms} when is_integer(Ms), Ms > 0 ->
+            {_, S1} = guard(fun() ->
+                {pluto_job_import:prune(now_ms() - Ms, false), S}
+            end, S),
+            {noreply, S1};
+        _ ->
+            {noreply, S}
+    end;
 handle_info(_, S) -> {noreply, S}.
 
 terminate(_, _) ->
@@ -189,14 +242,19 @@ dedupe(R, #state{seen = New, seen_old = Old} = S, Fun) ->
                 {#{Rid := Reply}, _} -> {Reply, S};
                 {_, #{Rid := Reply}} -> {Reply, S};
                 _ ->
-                    {Reply, S1} = Fun(),
-                    S2 = case maps:size(New) >= ?JOB_DEDUPE_MAX of
-                             true  -> S1#state{seen = #{}, seen_old = New};
-                             false -> S1
-                         end,
-                    {Reply, S2#state{seen = (S2#state.seen)#{Rid => Reply}}}
+                    case Fun() of
+                        {{deferred, _, _}, _} = D -> D;  %% remembered when done
+                        {Reply, S1} -> remember(Rid, Reply, S1)
+                    end
             end
     end.
+
+remember(Rid, Reply, #state{seen = New} = S1) ->
+    S2 = case maps:size(New) >= ?JOB_DEDUPE_MAX of
+             true  -> S1#state{seen = #{}, seen_old = New};
+             false -> S1
+         end,
+    {Reply, S2#state{seen = (S2#state.seen)#{Rid => Reply}}}.
 
 %%====================================================================
 %% Activation
@@ -387,7 +445,20 @@ keep_lock(#{<<"id">> := Id, <<"lock">> := _} = P, #state{renewed = R} = S) ->
         true ->
             P1 = pluto_job_lock:keep(P),
             P1 =:= P orelse save(P1),
-            S#state{renewed = R#{Id => Now}};
+            S1 = S#state{renewed = R#{Id => Now}},
+            %% Lost now (expired or taken while we could not renew): the
+            %% owner must know its job runs unprotected.
+            case is_map_key(<<"lock_lost">>, P1) andalso not is_map_key(<<"lock_lost">>, P) of
+                true ->
+                    #{<<"owner">> := O} = P1,
+                    St = maps:get(<<"state">>, state(P1), ?JOB_RUNNING),
+                    pluto_job_notice:event(job_lock_lost, P1, St),
+                    S1#state{board = pluto_job_notice:notify(
+                                       O, ?EVT_JOB_LOCK_LOST, P1, St,
+                                       #{<<"lock">> => maps:get(<<"lock">>, P1)},
+                                       S1#state.board)};
+                false -> S1
+            end;
         false -> S
     end;
 keep_lock(_, S) -> S.
@@ -497,6 +568,9 @@ watch_action(_, <<"notify">>, S) -> {null, S};
 watch_action(P, Action, S) ->
     case control_one(P, #{<<"action">> => Action}, S) of
         {ok, S1}         -> {Action, S1};
+        {{kill, St}, S1} ->
+            _ = spawn(fun() -> catch pluto_job_launcher:kill_orphan(St) end),
+            {Action, S1};
         {{error, W}, S1} -> {<<Action/binary, " failed: ", W/binary>>, S1}
     end.
 
@@ -519,14 +593,47 @@ control_tree(Actor, #{<<"job_id">> := Id} = R, S) ->
                 {V, Acc1} = control_one(X, R, Acc),
                 {{I, V}, Acc1}
             end, S, [P | Tree]),
-            case Res of
-                [{_, {error, _} = E}] -> {E, S1};
-                _ -> {{ok, #{<<"jobs">> => maps:from_list(
-                        [{I, case V of ok -> <<"ok">>; {error, W} -> W end}
-                         || {I, V} <- Res])}}, S1}
+            case [{I, St} || {I, {kill, St}} <- Res] of
+                []    -> {control_reply(Res), S1};
+                Kills -> {{deferred, Kills, Res}, S1}
             end;
         E -> {E, S}
     end.
+
+control_reply(Res) ->
+    case Res of
+        [{_, {error, _} = E}] -> E;
+        _ -> {ok, #{<<"jobs">> => maps:from_list(
+                [{I, case V of ok -> <<"ok">>; {error, W} -> W end}
+                 || {I, V} <- Res])}}
+    end.
+
+%% Kill orphaned commands in parallel, off the manager (each kill may
+%% take ?JOB_SCRIPT_MS), then hand the results back.
+run_kills(From, Rid, Kills, Res) ->
+    Self = self(),
+    spawn(fun() ->
+        Done = pmap(fun({I, St}) ->
+                        {I, try pluto_job_launcher:kill_orphan(St)
+                            catch _:_ -> {error, <<"kill_helper_failed">>}
+                            end}
+                    end, Kills),
+        Res1 = [case lists:keyfind(I, 1, Done) of
+                    {I, R} -> {I, R};
+                    false  -> {I, V}
+                end || {I, V} <- Res],
+        Self ! {kills_done, From, Rid, Res1}
+    end),
+    ok.
+
+pmap(F, L) ->
+    Parent = self(),
+    Refs = [begin
+                Ref = make_ref(),
+                spawn(fun() -> Parent ! {Ref, F(X)} end),
+                Ref
+            end || X <- L],
+    [receive {Ref, V} -> V end || Ref <- Refs].
 
 with_owned(Actor, Id, Fun) ->
     case pkg(Id) of
@@ -562,7 +669,7 @@ control_one(P, R, S) ->
             {ok, finish(P1, state(P1), S)};
         #{<<"sched">> := ?SCHED_QUEUED} -> {{error, <<"job_is_queued">>}, S};
         #{<<"sched">> := ?SCHED_ORPHANED} when Action =:= ?ACT_CANCEL ->
-            {pluto_job_launcher:kill_orphan(state(P)), S};
+            {{kill, state(P)}, S};
         #{<<"sched">> := ?SCHED_ORPHANED} ->
             {{error, <<"job_is_orphaned_only_cancel_works">>}, S};
         #{<<"id">> := Id} ->

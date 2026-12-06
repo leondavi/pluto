@@ -53,6 +53,10 @@ init([]) ->
         {backlog, Backlog},
         {buffer, 65536},
         {recbuf, 65536},
+        %% A client that stops reading must not block pushes forever:
+        %% give up (and close) after 5 s. Accepted sockets inherit this.
+        {send_timeout, 5000},
+        {send_timeout_close, true},
         {ip, Ip}
     ],
 

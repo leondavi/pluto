@@ -22,20 +22,22 @@
     register_agent/4,
     register_http_agent/5,
     unregister_agent/1,
+    unregister_agent/2,
+    unregister_session/2,
+    janitor/0,
+    purge_agents/1,
     send_msg/3,
     send_msg/4,
     broadcast/2,
     broadcast_to_sessions/2,
     list_agents/0,
     list_agents_detailed/0,
-    lookup_agent/1,
     find_agents/1,
     subscribe/2,
     unsubscribe/2,
     publish/3,
     agent_status/1,
     set_agent_status/2,
-    deliver_inbox/1,
     touch_http_agent/1,
     poll_inbox/1,
     unregister_http_agent/1,
@@ -47,6 +49,7 @@
     peek_inbox/2,
     ack_inbox/2,
     push_event_to_agent/2,
+    broadcast_event/2,   %% internal: used by pluto_agent_reg
     capture_snapshot/1,
     restore_from_snapshot/2
 ]).
@@ -56,7 +59,8 @@
          terminate/2]).
 
 -record(state, {
-    msg_seq = 0 :: non_neg_integer()  %% monotonic message sequence counter
+    msg_seq = 0 :: non_neg_integer(), %% monotonic message sequence counter
+    monitors = #{} :: #{pid() => reference()} %% monitored session processes
 }).
 
 %%====================================================================
@@ -83,11 +87,36 @@ register_agent(AgentId, SessionId, SessionPid) ->
 register_agent(AgentId, SessionId, SessionPid, Attrs) ->
     gen_server:call(?MODULE, {register, AgentId, SessionId, SessionPid, Attrs}).
 
-%% @doc Unregister an agent when its session ends.
+%% @doc Unregister an agent unconditionally (whatever session holds it).
 %% Marks the agent as disconnected and starts the grace period timer.
 -spec unregister_agent(binary()) -> ok.
 unregister_agent(AgentId) ->
-    gen_server:cast(?MODULE, {unregister, AgentId}).
+    gen_server:cast(?MODULE, {unregister, AgentId, any}).
+
+%% @doc Unregister an agent only if `SessionPid' is still the process
+%% that holds it. A session that lost its agent_id to a takeover must
+%% not tear down the new owner's registration, name and locks.
+-spec unregister_agent(binary(), pid()) -> ok.
+unregister_agent(AgentId, SessionPid) when is_pid(SessionPid) ->
+    gen_server:cast(?MODULE, {unregister, AgentId, {pid, SessionPid}}).
+
+%% @doc Unregister an agent only if it is still bound to `SessionId'.
+-spec unregister_session(binary(), binary()) -> ok.
+unregister_session(AgentId, SessionId) ->
+    gen_server:cast(?MODULE, {unregister, AgentId, {session_id, SessionId}}).
+
+%% @doc Forget every disconnected agent whose id starts with Prefix:
+%% record, locks, queued requests, inbox and counters (used by the
+%% self-test to clean up after itself). Returns how many were removed.
+-spec purge_agents(binary()) -> non_neg_integer().
+purge_agents(Prefix) when is_binary(Prefix), Prefix =/= <<>> ->
+    gen_server:call(?MODULE, {purge_agents, Prefix}).
+
+%% @doc Run the periodic housekeeping (see pluto_janitor) inside the hub
+%% so it is serialised with registrations.
+-spec janitor() -> ok.
+janitor() ->
+    gen_server:cast(?MODULE, janitor).
 
 %% @doc Send a direct message from one agent to another.
 %% The payload is forwarded as-is to the target session process.
@@ -127,14 +156,6 @@ list_agents() ->
 list_agents_detailed() ->
     gen_server:call(?MODULE, list_agents_detailed).
 
-%% @doc Look up an agent by agent_id.  Returns the agent record or not_found.
--spec lookup_agent(binary()) -> {ok, #agent{}} | {error, not_found}.
-lookup_agent(AgentId) ->
-    case ets:lookup(?ETS_AGENTS, AgentId) of
-        [Agent] -> {ok, Agent};
-        []      -> {error, not_found}
-    end.
-
 %% @doc Find agents matching a set of attribute filters.
 -spec find_agents(map()) -> [map()].
 find_agents(Filter) ->
@@ -164,11 +185,6 @@ agent_status(AgentId) ->
 -spec set_agent_status(binary(), binary()) -> ok.
 set_agent_status(AgentId, CustomStatus) ->
     gen_server:call(?MODULE, {set_agent_status, AgentId, CustomStatus}).
-
-%% @doc Deliver queued inbox messages to a reconnected agent.
--spec deliver_inbox(binary()) -> ok.
-deliver_inbox(AgentId) ->
-    gen_server:cast(?MODULE, {deliver_inbox, AgentId}).
 
 %% @doc Register an agent via HTTP (no persistent TCP session).
 %% Returns `{ok, Token, SessionId}`, `{ok, Token, SessionId, resumed}` when
@@ -207,9 +223,9 @@ poll_inbox(AgentId) ->
 -spec unregister_http_agent(binary()) -> ok | {error, not_found}.
 unregister_http_agent(Token) ->
     case ets:lookup(?ETS_HTTP_SESSIONS, Token) of
-        [#http_session{agent_id = AgentId}] ->
+        [#http_session{agent_id = AgentId, session_id = SessId}] ->
             ets:delete(?ETS_HTTP_SESSIONS, Token),
-            unregister_agent(AgentId),
+            unregister_session(AgentId, SessId),
             ok;
         [] ->
             {error, not_found}
@@ -284,16 +300,43 @@ restore_from_snapshot(AgentId, Snapshot) when is_map(Snapshot) ->
 
 init([]) ->
     ?LOG_INFO("pluto_msg_hub started"),
+    %% Timer refs left in the table by a previous incarnation point at a
+    %% dead process: drop them all and re-arm every disconnected agent.
+    ets:delete_all_objects(?ETS_GRACE_TIMERS),
     arm_restored_grace_timers(),
-    {ok, #state{}}.
+    {ok, adopt_sessions(#state{})}.
+
+%% ── malformed input: reply instead of crashing ──────────────────────
+handle_call({register, _AgentId, _SessionId, _SessionPid, Attrs}, _From, State)
+  when not is_map(Attrs) ->
+    {reply, {error, bad_request}, State};
+handle_call({register_http, _AgentId, Attrs, _Mode, TtlMs, Opts}, _From, State)
+  when not is_map(Attrs); not is_map(Opts);
+       not is_integer(TtlMs); TtlMs < 1 ->
+    {reply, {error, bad_request}, State};
+handle_call({restore_from_snapshot, _AgentId, Snapshot}, _From, State)
+  when not is_map(Snapshot) ->
+    {reply, {error, bad_request}, State};
+handle_call({restore_from_snapshot, _AgentId, Snapshot} = Req, From, State) ->
+    case pluto_validate:snapshot(Snapshot) of
+        ok -> do_handle_call(Req, From, State);
+        {error, _} -> {reply, {error, bad_request}, State}
+    end;
+handle_call({purge_agents, Prefix}, _From, State) ->
+    {reply, pluto_janitor:purge_agents(Prefix), State};
+handle_call(Req, From, State) ->
+    do_handle_call(Req, From, State).
 
 %% ── register ────────────────────────────────────────────────────────
-handle_call({register, AgentId, SessionId, SessionPid, Attrs}, _From, State) ->
+do_handle_call({register, AgentId, SessionId, SessionPid, Attrs}, _From, State0) ->
+    %% The monitor is taken over only for the name actually granted: a
+    %% strict-mode suffix must not drop the live owner's monitor.
     %% Extract optional resume_session_id from Attrs (added by session handler)
     ResumeSessionId = maps:get(resume_session_id, Attrs, undefined),
     CleanAttrs = maps:without([resume_session_id], Attrs),
     case pluto_name_registry:reserve_name(AgentId, SessionPid, tcp) of
         {ok, FinalId} ->
+            State = replace_monitor(FinalId, SessionPid, State0),
             {IsReconnect, ExistingSessId} = case ets:lookup(?ETS_AGENTS, FinalId) of
                 [#agent{status = disconnected, session_id = ESessId}] -> {true, ESessId};
                 _ -> {false, undefined}
@@ -306,7 +349,7 @@ handle_call({register, AgentId, SessionId, SessionPid, Attrs}, _From, State) ->
                 true  -> ResumeSessionId;
                 false -> SessionId
             end,
-            do_register(FinalId, ActualSessId, SessionPid, CleanAttrs, tcp),
+            pluto_agent_reg:do_register(FinalId, ActualSessId, SessionPid, CleanAttrs, tcp),
             case IsReconnect of
                 true  -> self() ! {deliver_inbox_sync, FinalId};
                 false -> ok
@@ -318,16 +361,17 @@ handle_call({register, AgentId, SessionId, SessionPid, Attrs}, _From, State) ->
             end,
             {reply, Reply, State};
         {ok, FinalId, evicted} ->
-            evict_http_sessions(FinalId),
-            do_register(FinalId, SessionId, SessionPid, Attrs, tcp),
+            State = replace_monitor(FinalId, SessionPid, State0),
+            pluto_agent_reg:evict_http_sessions(FinalId),
+            pluto_agent_reg:do_register(FinalId, SessionId, SessionPid, Attrs, tcp),
             {reply, {ok, SessionId}, State}
     end;
 
 %% ── register_http — HTTP/stateless session registration ─────────────
-handle_call({register_http, AgentId, Attrs, Mode, TtlMs, Opts}, _From, State) ->
+do_handle_call({register_http, AgentId, Attrs, Mode, TtlMs, Opts}, _From, State) ->
     ResumeSessionId = maps:get(resume_session_id, Opts, undefined),
     %% Pre-generate the token so we can use it as the owner reference
-    PreToken = generate_http_token(),
+    PreToken = pluto_agent_reg:generate_http_token(),
     case pluto_name_registry:reserve_name(AgentId, PreToken, Mode) of
         {ok, FinalId} ->
             {IsReconnect, ExistingSessId} = case ets:lookup(?ETS_AGENTS, FinalId) of
@@ -339,8 +383,8 @@ handle_call({register_http, AgentId, Attrs, Mode, TtlMs, Opts}, _From, State) ->
                         ResumeSessionId =/= undefined andalso
                         ResumeSessionId =:= ExistingSessId,
             {Token, SessId} = case IsResumed of
-                true  -> do_register_http_with_session(FinalId, PreToken, Attrs, Mode, TtlMs, ResumeSessionId);
-                false -> do_register_http_with_token(FinalId, PreToken, Attrs, Mode, TtlMs)
+                true  -> pluto_agent_reg:do_register_http_with_session(FinalId, PreToken, Attrs, Mode, TtlMs, ResumeSessionId);
+                false -> pluto_agent_reg:do_register_http_with_token(FinalId, PreToken, Attrs, Mode, TtlMs)
             end,
             case IsReconnect of
                 true  -> self() ! {deliver_inbox_sync, FinalId};
@@ -353,18 +397,18 @@ handle_call({register_http, AgentId, Attrs, Mode, TtlMs, Opts}, _From, State) ->
             end,
             {reply, Reply, State};
         {ok, FinalId, evicted} ->
-            evict_http_sessions(FinalId),
-            {Token, SessId} = do_register_http_with_token(FinalId, PreToken, Attrs, Mode, TtlMs),
+            pluto_agent_reg:evict_http_sessions(FinalId),
+            {Token, SessId} = pluto_agent_reg:do_register_http_with_token(FinalId, PreToken, Attrs, Mode, TtlMs),
             {reply, {ok, Token, SessId}, State}
     end;
 
 %% ── poll_inbox — retrieve and clear queued messages ─────────────────
-handle_call({poll_inbox, AgentId}, _From, State) ->
-    Messages = do_poll_inbox(AgentId),
+do_handle_call({poll_inbox, AgentId}, _From, State) ->
+    Messages = pluto_inbox:do_poll_inbox(AgentId),
     {reply, {ok, Messages}, State};
 
 %% ── send direct message (with optional request_id for ack) ──────────
-handle_call({send, From, To, Payload, RequestId}, _From,
+do_handle_call({send, From, To, Payload, RequestId}, _From,
             #state{msg_seq = Seq} = State) ->
     NewSeq = Seq + 1,
     MsgId = iolist_to_binary(io_lib:format("MSG-~w", [NewSeq])),
@@ -414,7 +458,7 @@ handle_call({send, From, To, Payload, RequestId}, _From,
           when (S =:= connected orelse S =:= recovered orelse S =:= recovered_from_file),
                (SType =:= http orelse SType =:= stateless) ->
             %% HTTP/stateless agent — queue message in inbox for polling
-            queue_inbox_message(To, Event2),
+            pluto_inbox:queue_inbox_message(To, Event2),
             pluto_stats:inc(messages_sent),
             pluto_stats:inc(messages_received),
             pluto_stats:inc_agent(From, messages_sent),
@@ -422,7 +466,7 @@ handle_call({send, From, To, Payload, RequestId}, _From,
             {reply, {ok, MsgId}, State#state{msg_seq = NewSeq}};
         [#agent{status = disconnected}] ->
             %% Agent is disconnected (grace period) — queue message in inbox
-            queue_inbox_message(To, Event2),
+            pluto_inbox:queue_inbox_message(To, Event2),
             pluto_stats:inc(messages_sent),
             pluto_stats:inc(messages_received),
             pluto_stats:inc_agent(From, messages_sent),
@@ -433,7 +477,7 @@ handle_call({send, From, To, Payload, RequestId}, _From,
     end;
 
 %% ── list agents ─────────────────────────────────────────────────────
-handle_call(list_agents, _From, State) ->
+do_handle_call(list_agents, _From, State) ->
     All = ets:tab2list(?ETS_AGENTS),
     Ids = [A#agent.agent_id || A <- All,
            A#agent.status =:= connected
@@ -442,7 +486,7 @@ handle_call(list_agents, _From, State) ->
     {reply, Ids, State};
 
 %% ── List agents with full detail (attributes, last-seen, status) ────
-handle_call(list_agents_detailed, _From, State) ->
+do_handle_call(list_agents_detailed, _From, State) ->
     AllAgents = ets:tab2list(?ETS_AGENTS),
     AgentMaps = [#{
         <<"agent_id">>      => A#agent.agent_id,
@@ -457,7 +501,7 @@ handle_call(list_agents_detailed, _From, State) ->
 %% ── Find agents by attribute filter ──────────────────────────────────
 %% Matches agents whose attributes contain all key-value pairs in Filter.
 %% Optionally filter by connection status or custom_status as well.
-handle_call({find_agents, Filter}, _From, State) ->
+do_handle_call({find_agents, Filter}, _From, State) ->
     AllAgents = ets:tab2list(?ETS_AGENTS),
     Matching = lists:filter(fun(#agent{attributes = Attrs, status = Status,
                                        custom_status = CStatus}) ->
@@ -491,9 +535,10 @@ handle_call({find_agents, Filter}, _From, State) ->
     {reply, Result, State};
 
 %% ── Subscribe to a named topic channel ──────────────────────────────
-handle_call({subscribe, AgentId, Topic}, _From, State) ->
+do_handle_call({subscribe, AgentId, Topic}, _From, State) ->
     case ets:lookup(?ETS_AGENTS, AgentId) of
-        [Agent = #agent{subscriptions = Subs}] ->
+        [Agent = #agent{subscriptions = Subs0}] ->
+            Subs = as_list(Subs0),
             case lists:member(Topic, Subs) of
                 true  -> ok;
                 false ->
@@ -506,11 +551,11 @@ handle_call({subscribe, AgentId, Topic}, _From, State) ->
     end;
 
 %% ── Unsubscribe from a topic channel ───────────────────────────────
-handle_call({unsubscribe, AgentId, Topic}, _From, State) ->
+do_handle_call({unsubscribe, AgentId, Topic}, _From, State) ->
     case ets:lookup(?ETS_AGENTS, AgentId) of
         [Agent = #agent{subscriptions = Subs}] ->
             ets:insert(?ETS_AGENTS,
-                       Agent#agent{subscriptions = lists:delete(Topic, Subs)}),
+                       Agent#agent{subscriptions = lists:delete(Topic, as_list(Subs))}),
             {reply, ok, State};
         [] ->
             {reply, {error, not_found}, State}
@@ -519,7 +564,7 @@ handle_call({unsubscribe, AgentId, Topic}, _From, State) ->
 %% ── Agent presence & status query ───────────────────────────────────
 %% Returns detailed status of a specific agent including connection state,
 %% last-seen time, custom status, attributes, and topic subscriptions.
-handle_call({agent_status, AgentId}, _From, State) ->
+do_handle_call({agent_status, AgentId}, _From, State) ->
     case ets:lookup(?ETS_AGENTS, AgentId) of
         [#agent{status = Status, last_seen = LastSeen,
                 custom_status = CStatus, attributes = Attrs,
@@ -536,7 +581,8 @@ handle_call({agent_status, AgentId}, _From, State) ->
             %% Add TTL info for HTTP/stateless agents
             Result = case ets:match_object(?ETS_HTTP_SESSIONS,
                          #http_session{agent_id = AgentId, _ = '_'}) of
-                [#http_session{ttl_ms = TtlMs, last_seen = HLastSeen}] ->
+                [#http_session{ttl_ms = TtlMs, last_seen = HLastSeen}]
+                  when is_integer(TtlMs), is_integer(HLastSeen) ->
                     Now = erlang:system_time(millisecond),
                     ExpiresIn = max(0, TtlMs - (Now - HLastSeen)),
                     Result0#{<<"ttl_ms">> => TtlMs,
@@ -550,7 +596,7 @@ handle_call({agent_status, AgentId}, _From, State) ->
     end;
 
 %% ── Set custom agent status (busy, idle, etc.) ──────────────────────
-handle_call({set_agent_status, AgentId, CustomStatus}, _From, State) ->
+do_handle_call({set_agent_status, AgentId, CustomStatus}, _From, State) ->
     case ets:lookup(?ETS_AGENTS, AgentId) of
         [Agent] ->
             ets:insert(?ETS_AGENTS, Agent#agent{custom_status = CustomStatus}),
@@ -559,126 +605,20 @@ handle_call({set_agent_status, AgentId, CustomStatus}, _From, State) ->
             {reply, {error, not_found}, State}
     end;
 
-handle_call({peek_inbox, AgentId, SinceToken}, _From, State) ->
-    InboxTtlMs = pluto_config:get(inbox_msg_ttl_ms, ?DEFAULT_INBOX_MSG_TTL_MS),
-    NowMs = erlang:system_time(millisecond),
-    Keys = ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}),
-    FilteredSeqs = lists:filter(fun(S) -> S > SinceToken end,
-                                lists:sort([S || [S] <- Keys])),
-    Messages = lists:filtermap(fun(Seq) ->
-        Key = {AgentId, Seq},
-        case ets:lookup(?ETS_MSG_INBOX, Key) of
-            [{_, {Event, InsertedAt}}] when NowMs - InsertedAt =< InboxTtlMs ->
-                {true, Event#{<<"seq_token">> => Seq}};
-            [{_, {_Event, _InsertedAt}}] ->
-                ets:delete(?ETS_MSG_INBOX, Key),
-                false;
-            [] -> false
-        end
-    end, FilteredSeqs),
-    {reply, {ok, Messages}, State};
+do_handle_call({peek_inbox, AgentId, SinceToken}, _From, State) ->
+    {reply, {ok, pluto_inbox:peek(AgentId, SinceToken)}, State};
 
 %% ── ack_inbox — delete messages with seq =< UpToSeq ────────────────
-handle_call({ack_inbox, AgentId, UpToSeq}, _From, State) ->
-    Keys = ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}),
-    Drained = lists:foldl(fun([Seq], Acc) when Seq =< UpToSeq ->
-                                  ets:delete(?ETS_MSG_INBOX, {AgentId, Seq}),
-                                  Acc + 1;
-                             ([_], Acc) -> Acc
-                          end, 0, Keys),
-    %% If the inbox is now empty, also drop the on-disk signal file.
-    case ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}) of
-        [] -> delete_signal_file(AgentId);
-        _  -> ok
-    end,
-    {reply, {ok, Drained}, State};
+do_handle_call({ack_inbox, AgentId, UpToSeq}, _From, State) ->
+    {reply, {ok, pluto_inbox:ack(AgentId, UpToSeq)}, State};
 
-%% ── capture_snapshot — build a self-restorable state map for AgentId ──
-handle_call({capture_snapshot, AgentId}, _From, State) ->
-    case ets:lookup(?ETS_AGENTS, AgentId) of
-        [#agent{agent_id    = AId,
-                session_id   = SessId,
-                attributes   = Attrs,
-                custom_status= CStatus,
-                subscriptions= Subs,
-                session_type = SType}] ->
-            Locks = pluto_lock_mgr:locks_for_agent(AgentId),
-            LockMaps = [#{
-                <<"lock_ref">>      => L#lock.lock_ref,
-                <<"resource">>      => L#lock.resource,
-                <<"mode">>          => atom_to_binary(L#lock.mode, utf8),
-                <<"fencing_token">> => L#lock.fencing_token,
-                <<"expires_at">>    => L#lock.expires_at
-            } || L <- Locks],
-            Snapshot = #{
-                <<"version">>        => list_to_binary(?VERSION),
-                <<"taken_at">>       => erlang:system_time(millisecond),
-                <<"agent_id">>       => AId,
-                <<"session_id">>     => case SessId of undefined -> null; _ -> SessId end,
-                <<"attributes">>     => Attrs,
-                <<"custom_status">>  => CStatus,
-                <<"subscriptions">>  => Subs,
-                <<"session_type">>   => atom_to_binary(SType, utf8),
-                <<"held_locks">>     => LockMaps
-            },
-            {reply, {ok, Snapshot}, State};
-        [] ->
-            {reply, {error, not_found}, State}
-    end;
+%% ── capture / restore of a self-snapshot (see pluto_agent_reg) ───────
+do_handle_call({capture_snapshot, AgentId}, _From, State) ->
+    {reply, pluto_agent_reg:capture_snapshot(AgentId), State};
+do_handle_call({restore_from_snapshot, AgentId, Snapshot}, _From, State) ->
+    {reply, pluto_agent_reg:restore_snapshot(AgentId, Snapshot), State};
 
-%% ── restore_from_snapshot — overlay snapshot onto a freshly registered session
-handle_call({restore_from_snapshot, AgentId, Snapshot}, _From, State) ->
-    case ets:lookup(?ETS_AGENTS, AgentId) of
-        [Agent = #agent{}] ->
-            SnapAttrs    = maps:get(<<"attributes">>, Snapshot, #{}),
-            SnapCStatus  = maps:get(<<"custom_status">>, Snapshot, Agent#agent.custom_status),
-            SnapSubs     = maps:get(<<"subscriptions">>, Snapshot, []),
-            SnapLocks    = maps:get(<<"held_locks">>, Snapshot, []),
-            SnapTakenAt  = maps:get(<<"taken_at">>, Snapshot, 0),
-
-            %% Merge attributes: snapshot values win on conflict (agent's prior identity)
-            MergedAttrs = maps:merge(Agent#agent.attributes, SnapAttrs),
-            ets:insert(?ETS_AGENTS, Agent#agent{
-                attributes    = MergedAttrs,
-                custom_status = SnapCStatus,
-                subscriptions = SnapSubs,
-                status        = recovered_from_file
-            }),
-
-            %% Determine which snapshot locks are still held by this agent.
-            %% Locks released since the snapshot are "lost".
-            CurrentLocks = pluto_lock_mgr:locks_for_agent(AgentId),
-            CurrentRefs  = [L#lock.lock_ref || L <- CurrentLocks],
-            {Reclaimed, Lost} = lists:foldl(fun(LockMap, {Ok, Bad}) ->
-                Ref = maps:get(<<"lock_ref">>, LockMap, undefined),
-                case Ref =/= undefined andalso lists:member(Ref, CurrentRefs) of
-                    true  -> {[LockMap | Ok], Bad};
-                    false -> {Ok, [LockMap | Bad]}
-                end
-            end, {[], []}, SnapLocks),
-
-            pluto_event_log:log(snapshot_restored,
-                                #{agent_id => AgentId,
-                                  taken_at => SnapTakenAt,
-                                  reclaimed => length(Reclaimed),
-                                  lost => length(Lost)}),
-
-            Result = #{
-                <<"status">>          => ?STATUS_OK,
-                <<"agent_id">>        => AgentId,
-                <<"session_id">>      => Agent#agent.session_id,
-                <<"taken_at">>        => SnapTakenAt,
-                <<"reclaimed_locks">> => lists:reverse(Reclaimed),
-                <<"lost_locks">>      => lists:reverse(Lost),
-                <<"attributes">>      => MergedAttrs,
-                <<"subscriptions">>   => SnapSubs
-            },
-            {reply, {ok, Result}, State};
-        [] ->
-            {reply, {error, not_registered}, State}
-    end;
-
-handle_call(_Request, _From, State) ->
+do_handle_call(_Request, _From, State) ->
     {reply, {error, unknown_request}, State}.
 
 %% ── broadcast ───────────────────────────────────────────────────────
@@ -718,44 +658,14 @@ handle_cast({broadcast_to_sessions, From, Payload}, State) ->
     {noreply, State};
 
 %% ── unregister ──────────────────────────────────────────────────────
+handle_cast({unregister, AgentId, Match}, State) ->
+    {noreply, do_unregister(AgentId, Match, State)};
 handle_cast({unregister, AgentId}, State) ->
-    case ets:lookup(?ETS_AGENTS, AgentId) of
-        [Agent = #agent{session_id = SessId}] ->
-            %% Mark as disconnected rather than deleting
-            Now = erlang:system_time(millisecond),
-            ets:insert(?ETS_AGENTS, Agent#agent{
-                status      = disconnected,
-                session_pid = undefined,
-                last_seen   = Now
-            }),
-            pluto_stats:inc(agents_disconnected),
-            pluto_stats:inc_agent(AgentId, disconnections),
-            %% Release from centralized name registry
-            pluto_name_registry:release_name(AgentId),
-            %% Remove the session record
-            ets:delete(?ETS_SESSIONS, SessId),
-            %% Evict all HTTP session tokens for this agent. Without this,
-            %% an orphaned client could keep polling /agents/poll with the
-            %% old token after unregister and drain inbox messages destined
-            %% for whoever next claims the same agent_id. Grace-period
-            %% reconnects use session_id (not the token) so they are
-            %% unaffected — the reconnecting client gets a fresh token.
-            evict_http_sessions(AgentId),
-            %% Notify other agents
-            broadcast_event(#{
-                <<"event">>    => ?EVT_AGENT_LEFT,
-                <<"agent_id">> => AgentId
-            }, AgentId),
-            %% Orphan any tasks assigned to this agent
-            orphan_agent_tasks(AgentId),
-            %% Start the grace-period timer
-            GraceMs = pluto_config:get(reconnect_grace_ms, ?DEFAULT_RECONNECT_GRACE_MS),
-            TRef = erlang:send_after(GraceMs, self(), {grace_expired, AgentId}),
-            ets:insert(?ETS_GRACE_TIMERS, {AgentId, TRef}),
-            ok;
-        [] ->
-            ok
-    end,
+    {noreply, do_unregister(AgentId, any, State)};
+
+%% ── periodic housekeeping ───────────────────────────────────────────
+handle_cast(janitor, State) ->
+    pluto_janitor:run(),
     {noreply, State};
 
 %% ── Publish a message to all subscribers of a topic ────────────────
@@ -772,20 +682,15 @@ handle_cast({publish, From, Topic, Payload}, State) ->
     lists:foreach(fun(#agent{agent_id = AId, subscriptions = Subs,
                              status = S} = Agent) ->
         case is_active_status(S) andalso AId =/= From
-             andalso lists:member(Topic, Subs) of
+             andalso lists:member(Topic, as_list(Subs)) of
             true  -> deliver_to_active(Agent, Event);
             false -> ok
         end
     end, AllAgents),
     {noreply, State};
 
-%% ── deliver_inbox (async) ───────────────────────────────────────────
-handle_cast({deliver_inbox, AgentId}, State) ->
-    do_deliver_inbox(AgentId),
-    {noreply, State};
-
 handle_cast(sweep_inbox, State) ->
-    do_sweep_inbox(),
+    pluto_inbox:do_sweep_inbox(),
     {noreply, State};
 
 handle_cast(_Msg, State) ->
@@ -793,7 +698,7 @@ handle_cast(_Msg, State) ->
 
 %% ── Deliver inbox on reconnect (sync from register handler) ─────────
 handle_info({deliver_inbox_sync, AgentId}, State) ->
-    do_deliver_inbox(AgentId),
+    pluto_inbox:do_deliver_inbox(AgentId),
     {noreply, State};
 
 %% ── Grace period expiry ─────────────────────────────────────────────
@@ -802,6 +707,9 @@ handle_info({grace_expired, AgentId}, State) ->
         [Agent = #agent{status = disconnected}] ->
             ?LOG_INFO("Grace period expired for agent ~s -- releasing locks",
                       [AgentId]),
+            ets:delete(?ETS_GRACE_TIMERS, AgentId),
+            %% Nobody is left to receive a queued grant.
+            pluto_lock_mgr:drop_agent(AgentId),
             %% Release all locks held by this agent
             Locks = pluto_lock_mgr:locks_for_agent(AgentId),
             lists:foreach(fun(#lock{lock_ref = Ref}) ->
@@ -819,14 +727,26 @@ handle_info({grace_expired, AgentId}, State) ->
             %% Release from centralized name registry
             pluto_name_registry:release_name(AgentId),
             %% Evict stale HTTP tokens
-            evict_http_sessions(AgentId),
+            pluto_agent_reg:evict_http_sessions(AgentId),
             %% Clean up inbox
-            clear_inbox(AgentId);
+            pluto_inbox:clear_inbox(AgentId);
         _ ->
             %% Agent has reconnected in the meantime — nothing to do
             ok
     end,
     {noreply, State};
+
+%% ── A monitored session process died ───────────────────────────────
+%% Normally the session's own cleanup already unregistered it; this
+%% covers a session killed before it could (e.g. exit/2). Only the
+%% agent still bound to that very process is touched.
+handle_info({'DOWN', _MRef, process, Pid, _Reason}, #state{monitors = Mons} = State) ->
+    State1 = State#state{monitors = maps:remove(Pid, Mons)},
+    Owned = ets:match_object(?ETS_AGENTS, #agent{session_pid = Pid, _ = '_'}),
+    State2 = lists:foldl(fun(#agent{agent_id = AId}, Acc) ->
+                                 do_unregister(AId, {pid, Pid}, Acc)
+                         end, State1, Owned),
+    {noreply, State2};
 
 handle_info(_Info, State) ->
     {noreply, State}.
@@ -835,78 +755,132 @@ terminate(_Reason, _State) ->
     ok.
 
 %%====================================================================
+%% Unregister / session monitoring
+%%====================================================================
+
+%% @private Mark an agent disconnected and start its grace period, but
+%% only if `Match' still describes the session that holds it and it is
+%% currently live.
+do_unregister(AgentId, Match, State) ->
+    case ets:lookup(?ETS_AGENTS, AgentId) of
+        [Agent = #agent{status = Status, session_id = SessId, session_pid = Pid}] ->
+            case is_active_status(Status) andalso session_matches(Agent, Match) of
+                true  ->
+                    mark_disconnected(Agent),
+                    case is_pid(Pid) of
+                        true ->
+                            pluto_lock_mgr:drop_waiters(AgentId, Pid),
+                            demonitor_session(Pid, State);
+                        false ->
+                            State
+                    end;
+                false ->
+                    ?LOG_INFO("Ignoring stale unregister of ~s (session ~p, "
+                              "match ~p)", [AgentId, SessId, Match]),
+                    State
+            end;
+        [] ->
+            State
+    end.
+
+session_matches(_Agent, any) -> true;
+session_matches(#agent{session_pid = P}, {pid, P}) -> true;
+session_matches(#agent{session_id = S}, {session_id, S}) -> true;
+session_matches(_, _) -> false.
+
+mark_disconnected(Agent = #agent{agent_id = AgentId, session_id = SessId}) ->
+    %% Mark as disconnected rather than deleting
+    Now = erlang:system_time(millisecond),
+    ets:insert(?ETS_AGENTS, Agent#agent{
+        status      = disconnected,
+        session_pid = undefined,
+        last_seen   = Now
+    }),
+    pluto_stats:inc(agents_disconnected),
+    pluto_stats:inc_agent(AgentId, disconnections),
+    %% Release from centralized name registry
+    pluto_name_registry:release_name(AgentId),
+    %% Remove the session record
+    ets:delete(?ETS_SESSIONS, SessId),
+    ets:delete(?ETS_LIVENESS, SessId),
+    %% Evict all HTTP session tokens for this agent. Without this,
+    %% an orphaned client could keep polling /agents/poll with the
+    %% old token after unregister and drain inbox messages destined
+    %% for whoever next claims the same agent_id. Grace-period
+    %% reconnects use session_id (not the token) so they are
+    %% unaffected — the reconnecting client gets a fresh token.
+    pluto_agent_reg:evict_http_sessions(AgentId),
+    %% Notify other agents
+    broadcast_event(#{
+        <<"event">>    => ?EVT_AGENT_LEFT,
+        <<"agent_id">> => AgentId
+    }, AgentId),
+    %% Orphan any tasks assigned to this agent
+    pluto_agent_reg:orphan_agent_tasks(AgentId),
+    arm_grace_timer(AgentId).
+
+%% @private (Re)start the grace-period timer of a disconnected agent.
+arm_grace_timer(AgentId) ->
+    case ets:lookup(?ETS_GRACE_TIMERS, AgentId) of
+        [{_, Old}] -> erlang:cancel_timer(Old);
+        []         -> ok
+    end,
+    GraceMs = pluto_config:get(reconnect_grace_ms, ?DEFAULT_RECONNECT_GRACE_MS),
+    TRef = erlang:send_after(GraceMs, self(), {grace_expired, AgentId}),
+    ets:insert(?ETS_GRACE_TIMERS, {AgentId, TRef}),
+    ok.
+
+%% @private Monitor the new session process once, and drop the monitor
+%% of the process it replaces (takeover / re-register).
+replace_monitor(AgentId, NewPid, State) ->
+    State1 = case ets:lookup(?ETS_AGENTS, AgentId) of
+                 [#agent{session_pid = Old}] when is_pid(Old), Old =/= NewPid ->
+                     demonitor_session(Old, State);
+                 _ ->
+                     State
+             end,
+    monitor_session(NewPid, State1).
+
+monitor_session(Pid, #state{monitors = Mons} = State) when is_pid(Pid) ->
+    case maps:is_key(Pid, Mons) of
+        true  -> State;
+        false -> State#state{monitors = Mons#{Pid => erlang:monitor(process, Pid)}}
+    end;
+monitor_session(_, State) ->
+    State.
+
+demonitor_session(Pid, #state{monitors = Mons} = State) ->
+    case maps:take(Pid, Mons) of
+        {MRef, Rest} ->
+            erlang:demonitor(MRef, [flush]),
+            State#state{monitors = Rest};
+        error ->
+            State
+    end.
+
+%% @private After a restart of this server: monitor the live sessions
+%% again and unregister the ones whose process died meanwhile.
+adopt_sessions(State) ->
+    lists:foldl(fun(#agent{agent_id = AId, session_pid = Pid, status = St}, Acc)
+                      when is_pid(Pid) ->
+                        case is_active_status(St) andalso is_process_alive(Pid) of
+                            true  -> monitor_session(Pid, Acc);
+                            false -> do_unregister(AId, {pid, Pid}, Acc)
+                        end;
+                   (_, Acc) -> Acc
+                end, State, ets:tab2list(?ETS_AGENTS)).
+
+as_list(L) when is_list(L) -> L;
+as_list(_) -> [].
+
+%%====================================================================
 %% Internal functions
 %%====================================================================
 
-%% @private Perform the actual registration: insert agent and session records,
-%% update liveness, and broadcast the join event.
-do_register(AgentId, SessionId, SessionPid, Attrs, SessionType) ->
-    Now = pluto_lease:now_ms(),
-    SysNow = erlang:system_time(millisecond),
-
-    %% Cancel any pending grace timer for this agent
-    case ets:lookup(?ETS_GRACE_TIMERS, AgentId) of
-        [{_, TRef}] ->
-            erlang:cancel_timer(TRef),
-            ets:delete(?ETS_GRACE_TIMERS, AgentId);
-        [] -> ok
-    end,
-
-    %% Preserve existing attributes/subscriptions on reconnect
-    {MergedAttrs, ExistingSubs} = case ets:lookup(?ETS_AGENTS, AgentId) of
-        [#agent{attributes = OldAttrs, subscriptions = OldSubs}] ->
-            {maps:merge(OldAttrs, Attrs), OldSubs};
-        [] ->
-            {Attrs, []}
-    end,
-    %% Always register as connected; the resumed flag in the register
-    %% response is the signal for "came back from a grace window".
-    %% Using recovered here caused online: false in agent_status responses
-    %% because the status never transitioned back to connected.
-    NewStatus = connected,
-
-    %% Upsert agent record
-    Agent = #agent{
-        agent_id      = AgentId,
-        session_id    = SessionId,
-        session_pid   = SessionPid,
-        status        = NewStatus,
-        connected_at  = Now,
-        attributes    = MergedAttrs,
-        last_seen     = SysNow,
-        custom_status = <<"online">>,
-        subscriptions = ExistingSubs,
-        session_type  = SessionType
-    },
-    ets:insert(?ETS_AGENTS, Agent),
-
-    %% Insert session record
-    Session = #session{
-        session_id  = SessionId,
-        agent_id    = AgentId,
-        session_pid = SessionPid
-    },
-    ets:insert(?ETS_SESSIONS, Session),
-
-    %% Initialise liveness timestamp
-    ets:insert(?ETS_LIVENESS, {SessionId, Now}),
-
-    %% Monitor the session process so we clean up if it crashes
-    erlang:monitor(process, SessionPid),
-
-    %% Track stats
-    pluto_stats:inc(agents_registered),
-    pluto_stats:inc_agent(AgentId, registrations),
-
-    %% Broadcast agent_joined to all other connected agents
-    broadcast_event(#{
-        <<"event">>    => ?EVT_AGENT_JOINED,
-        <<"agent_id">> => AgentId
-    }, AgentId),
-
-    ok.
-
 %% @private Send an event to all active (connected + recovered) agents except `ExcludeAgentId`.
+%% The self-test's own comings and goings are not announced.
+broadcast_event(_Event, <<"selftest-", _/binary>>) ->
+    ok;
 broadcast_event(Event, ExcludeAgentId) ->
     AllAgents = ets:tab2list(?ETS_AGENTS),
     lists:foreach(fun(#agent{agent_id = AId, session_pid = Pid, status = S}) ->
@@ -930,7 +904,7 @@ push_event_to_agent(AgentId, Event) ->
             ok;
         [#agent{status = S}] when S =:= connected; S =:= disconnected;
                                     S =:= recovered; S =:= recovered_from_file ->
-            queue_inbox_message(AgentId, Event);
+            pluto_inbox:queue_inbox_message(AgentId, Event);
         _ ->
             ok
     end.
@@ -945,14 +919,8 @@ arm_restored_grace_timers() ->
     GraceMs = pluto_config:get(reconnect_grace_ms, ?DEFAULT_RECONNECT_GRACE_MS),
     Armed = lists:foldl(fun
         (#agent{agent_id = AId, status = disconnected}, N) ->
-            case ets:lookup(?ETS_GRACE_TIMERS, AId) of
-                [] ->
-                    TRef = erlang:send_after(GraceMs, self(), {grace_expired, AId}),
-                    ets:insert(?ETS_GRACE_TIMERS, {AId, TRef}),
-                    N + 1;
-                _ ->
-                    N
-            end;
+            arm_grace_timer(AId),
+            N + 1;
         (_, N) ->
             N
     end, 0, ets:tab2list(?ETS_AGENTS)),
@@ -973,319 +941,4 @@ deliver_to_active(#agent{session_pid = Pid}, Event) when is_pid(Pid) ->
     Pid ! {pluto_event, Event},
     ok;
 deliver_to_active(#agent{agent_id = AgentId}, Event) ->
-    queue_inbox_message(AgentId, Event).
-
-%% @private Queue a message in an offline agent's inbox (bounded).
-queue_inbox_message(AgentId, Event) ->
-    MaxInbox = pluto_config:get(max_inbox_size, ?DEFAULT_MAX_INBOX_SIZE),
-    Seq = erlang:unique_integer([monotonic, positive]),
-    Key = {AgentId, Seq},
-    %% Count current inbox size
-    Pattern = {{AgentId, '_'}, '_'},
-    CurrentSize = length(ets:match(?ETS_MSG_INBOX, Pattern)),
-    InsertedAt = erlang:system_time(millisecond),
-    case CurrentSize < MaxInbox of
-        true ->
-            ets:insert(?ETS_MSG_INBOX, {Key, {Event, InsertedAt}});
-        false ->
-            %% Inbox full — drop oldest
-            case ets:match(?ETS_MSG_INBOX, Pattern) of
-                [[]] -> ok;
-                Matches when length(Matches) > 0 ->
-                    %% ordered_set so first match is oldest
-                    OldestKey = {AgentId, lists:min([S || [S] <- ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'})])},
-                    ets:delete(?ETS_MSG_INBOX, OldestKey),
-                    ets:insert(?ETS_MSG_INBOX, {Key, {Event, InsertedAt}});
-                _ -> ok
-            end
-    end,
-    %% Notify any long-poll waiter
-    notify_long_poll(AgentId),
-    %% Write file-based signal
-    write_signal_file(AgentId),
-    ok.
-
-%% @private Deliver all queued inbox messages to a reconnected agent.
-do_deliver_inbox(AgentId) ->
-    InboxTtlMs = pluto_config:get(inbox_msg_ttl_ms, ?DEFAULT_INBOX_MSG_TTL_MS),
-    NowMs = erlang:system_time(millisecond),
-    case ets:lookup(?ETS_AGENTS, AgentId) of
-        [#agent{status = AgSt, session_pid = Pid}]
-          when (AgSt =:= connected orelse AgSt =:= recovered
-                orelse AgSt =:= recovered_from_file), is_pid(Pid) ->
-            Keys = ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}),
-            SortedSeqs = lists:sort([Seq || [Seq] <- Keys]),
-            lists:foreach(fun(Seq) ->
-                Key = {AgentId, Seq},
-                case ets:lookup(?ETS_MSG_INBOX, Key) of
-                    [{_, {Event, InsertedAt}}] ->
-                        ets:delete(?ETS_MSG_INBOX, Key),
-                        case NowMs - InsertedAt > InboxTtlMs of
-                            true  -> ok; %% expired, skip
-                            false -> Pid ! {pluto_event, Event}
-                        end;
-                    [] -> ok
-                end
-            end, SortedSeqs);
-        _ -> ok
-    end.
-
-%% @private Clear all inbox messages for an agent.
-clear_inbox(AgentId) ->
-    Keys = ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}),
-    lists:foreach(fun([Seq]) ->
-        ets:delete(?ETS_MSG_INBOX, {AgentId, Seq})
-    end, Keys).
-
-%% @private Emit tasks_orphaned event when an agent disconnects with active tasks.
-orphan_agent_tasks(AgentId) ->
-    AllTasks = ets:tab2list(?ETS_TASKS),
-    Orphaned = [T || {_TId, T} <- AllTasks,
-                     maps:get(<<"assignee">>, T, undefined) =:= AgentId,
-                     maps:get(<<"status">>, T, undefined) =/= <<"complete">>,
-                     maps:get(<<"status">>, T, undefined) =/= <<"failed">>],
-    case Orphaned of
-        [] -> ok;
-        _ ->
-            OrphanIds = [maps:get(<<"task_id">>, T) || T <- Orphaned],
-            %% Mark tasks as orphaned
-            lists:foreach(fun(T) ->
-                TId = maps:get(<<"task_id">>, T),
-                ets:insert(?ETS_TASKS, {TId, T#{<<"status">> => <<"orphaned">>}})
-            end, Orphaned),
-            %% Broadcast orphaned event
-            Event = #{
-                <<"event">>    => ?EVT_TASKS_ORPHANED,
-                <<"agent_id">> => AgentId,
-                <<"task_ids">> => OrphanIds
-            },
-            broadcast_event(Event, AgentId),
-            pluto_event_log:log(tasks_orphaned, #{agent_id => AgentId,
-                                                   task_ids => OrphanIds})
-    end.
-
-%% @private Register an agent via HTTP. Creates agent record and HTTP session.
-%% Returns {Token, SessionId}.
-%% @private Register an HTTP agent using a pre-generated token.
-do_register_http_with_token(AgentId, Token, Attrs, Mode, TtlMs) ->
-    SessionId = generate_http_session_id(),
-    Now = pluto_lease:now_ms(),
-    SysNow = erlang:system_time(millisecond),
-
-    %% Preserve existing attributes/subscriptions on reconnect
-    {MergedAttrs, ExistingSubs} = case ets:lookup(?ETS_AGENTS, AgentId) of
-        [#agent{attributes = OldAttrs, subscriptions = OldSubs}] ->
-            {maps:merge(OldAttrs, Attrs), OldSubs};
-        [] ->
-            {Attrs, []}
-    end,
-
-    %% Evict any previous HTTP sessions for this agent
-    evict_http_sessions(AgentId),
-
-    %% Create agent record (no session_pid for HTTP agents)
-    Agent = #agent{
-        agent_id      = AgentId,
-        session_id    = SessionId,
-        session_pid   = undefined,
-        status        = connected,
-        connected_at  = Now,
-        attributes    = MergedAttrs,
-        last_seen     = SysNow,
-        custom_status = <<"online">>,
-        subscriptions = ExistingSubs,
-        session_type  = Mode
-    },
-    ets:insert(?ETS_AGENTS, Agent),
-
-    %% Create HTTP session record
-    HttpSession = #http_session{
-        token      = Token,
-        agent_id   = AgentId,
-        session_id = SessionId,
-        ttl_ms     = TtlMs,
-        last_seen  = SysNow,
-        mode       = Mode
-    },
-    ets:insert(?ETS_HTTP_SESSIONS, HttpSession),
-
-    %% Insert session record
-    Session = #session{
-        session_id  = SessionId,
-        agent_id    = AgentId,
-        session_pid = undefined
-    },
-    ets:insert(?ETS_SESSIONS, Session),
-
-    %% Track stats
-    pluto_stats:inc(agents_registered),
-    pluto_stats:inc_agent(AgentId, registrations),
-
-    %% Broadcast agent_joined
-    broadcast_event(#{
-        <<"event">>    => ?EVT_AGENT_JOINED,
-        <<"agent_id">> => AgentId
-    }, AgentId),
-
-    pluto_event_log:log(agent_registered, #{agent_id => AgentId,
-                                            session_id => SessionId,
-                                            mode => Mode}),
-
-    {Token, SessionId}.
-
-%% @private Generate a cryptographically random HTTP session token.
-%% 16 bytes = 128-bit entropy (32 hex chars). Bump to 32/64 if needed.
-generate_http_token() ->
-    Hex = binary:encode_hex(crypto:strong_rand_bytes(16)),
-    <<"PLUTO-", Hex/binary>>.
-
-%% @private Generate an HTTP session ID.
-generate_http_session_id() ->
-    Hex = binary:encode_hex(crypto:strong_rand_bytes(8)),
-    <<"HTTP-SESS-", Hex/binary>>.
-
-%% @private Re-register an HTTP agent preserving the existing session_id (session resumption).
-%% Used when the client provides the old session_id and the agent was disconnected.
-do_register_http_with_session(AgentId, Token, Attrs, Mode, TtlMs, OldSessionId) ->
-    Now = pluto_lease:now_ms(),
-    SysNow = erlang:system_time(millisecond),
-    {MergedAttrs, ExistingSubs} = case ets:lookup(?ETS_AGENTS, AgentId) of
-        [#agent{attributes = OldAttrs, subscriptions = OldSubs}] ->
-            {maps:merge(OldAttrs, Attrs), OldSubs};
-        [] ->
-            {Attrs, []}
-    end,
-    evict_http_sessions(AgentId),
-    Agent = #agent{
-        agent_id      = AgentId,
-        session_id    = OldSessionId,
-        session_pid   = undefined,
-        status        = recovered,
-        connected_at  = Now,
-        attributes    = MergedAttrs,
-        last_seen     = SysNow,
-        custom_status = <<"online">>,
-        subscriptions = ExistingSubs,
-        session_type  = Mode
-    },
-    ets:insert(?ETS_AGENTS, Agent),
-    HttpSession = #http_session{
-        token      = Token,
-        agent_id   = AgentId,
-        session_id = OldSessionId,
-        ttl_ms     = TtlMs,
-        last_seen  = SysNow,
-        mode       = Mode
-    },
-    ets:insert(?ETS_HTTP_SESSIONS, HttpSession),
-    Session = #session{
-        session_id  = OldSessionId,
-        agent_id    = AgentId,
-        session_pid = undefined
-    },
-    ets:insert(?ETS_SESSIONS, Session),
-    pluto_stats:inc(agents_registered),
-    pluto_stats:inc_agent(AgentId, registrations),
-    broadcast_event(#{
-        <<"event">>    => ?EVT_AGENT_JOINED,
-        <<"agent_id">> => AgentId
-    }, AgentId),
-    pluto_event_log:log(agent_registered, #{agent_id => AgentId,
-                                            session_id => OldSessionId,
-                                            mode => Mode,
-                                            resumed => true}),
-    {Token, OldSessionId}.
-
-%% @private Evict all HTTP sessions for a given agent_id.
-evict_http_sessions(AgentId) ->
-    Sessions = ets:match_object(?ETS_HTTP_SESSIONS,
-                                #http_session{agent_id = AgentId, _ = '_'}),
-    lists:foreach(fun(#http_session{token = T}) ->
-        ets:delete(?ETS_HTTP_SESSIONS, T)
-    end, Sessions).
-
-%% @private Poll inbox: retrieve and delete all queued messages for an agent.
-do_poll_inbox(AgentId) ->
-    InboxTtlMs = pluto_config:get(inbox_msg_ttl_ms, ?DEFAULT_INBOX_MSG_TTL_MS),
-    NowMs = erlang:system_time(millisecond),
-    Keys = ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}),
-    SortedSeqs = lists:sort([S || [S] <- Keys]),
-    Messages = lists:filtermap(fun(Seq) ->
-        Key = {AgentId, Seq},
-        case ets:lookup(?ETS_MSG_INBOX, Key) of
-            [{_, {Event, InsertedAt}}] ->
-                ets:delete(?ETS_MSG_INBOX, Key),
-                case NowMs - InsertedAt > InboxTtlMs of
-                    true  -> false; %% expired
-                    false -> {true, Event#{<<"seq_token">> => Seq}}
-                end;
-            [] ->
-                false
-        end
-    end, SortedSeqs),
-    %% Delete the signal file since inbox is now drained
-    delete_signal_file(AgentId),
-    Messages.
-
-%% @private Notify a waiting long-poll process that a message arrived.
-notify_long_poll(AgentId) ->
-    case ets:lookup(?ETS_LONG_POLL, AgentId) of
-        [{_, Pid}] ->
-            ?LOG_INFO("notify_long_poll: notifying ~p for agent ~s", [Pid, AgentId]),
-            Pid ! {long_poll_notify, AgentId},
-            ok;
-        [] ->
-            ok
-    end.
-
-%% @private Write a signal file indicating messages are waiting.
-write_signal_file(AgentId) ->
-    SignalDir = pluto_config:get(signal_dir, ?DEFAULT_SIGNAL_DIR),
-    %% Sanitize agent_id for filesystem safety
-    SafeId = sanitize_filename(AgentId),
-    FilePath = filename:join(SignalDir, <<SafeId/binary, ".signal">>),
-    Now = erlang:system_time(millisecond),
-    %% Count pending messages
-    Keys = ets:match(?ETS_MSG_INBOX, {{AgentId, '$1'}, '_'}),
-    Count = length(Keys),
-    Content = pluto_protocol_json:encode(#{
-        <<"agent_id">> => AgentId,
-        <<"pending_messages">> => Count,
-        <<"timestamp">> => Now
-    }),
-    file:write_file(FilePath, Content).
-
-%% @private Delete the signal file for an agent (inbox drained).
-delete_signal_file(AgentId) ->
-    SignalDir = pluto_config:get(signal_dir, ?DEFAULT_SIGNAL_DIR),
-    SafeId = sanitize_filename(AgentId),
-    FilePath = filename:join(SignalDir, <<SafeId/binary, ".signal">>),
-    file:delete(FilePath).
-
-%% @private Sanitize a binary for use as a filename (replace unsafe chars).
-sanitize_filename(Bin) ->
-    << <<(case C of
-        C when C >= $a, C =< $z -> C;
-        C when C >= $A, C =< $Z -> C;
-        C when C >= $0, C =< $9 -> C;
-        $- -> C;
-        $_ -> C;
-        $. -> C;
-        _ -> $_
-    end)>> || <<C>> <= Bin >>.
-
-%% @private Sweep all expired inbox messages across all agents.
-do_sweep_inbox() ->
-    InboxTtlMs = pluto_config:get(inbox_msg_ttl_ms, ?DEFAULT_INBOX_MSG_TTL_MS),
-    NowMs = erlang:system_time(millisecond),
-    AllEntries = ets:tab2list(?ETS_MSG_INBOX),
-    Expired = lists:filter(fun({_Key, {_Event, InsertedAt}}) ->
-        NowMs - InsertedAt > InboxTtlMs
-    end, AllEntries),
-    lists:foreach(fun({Key, _}) ->
-        ets:delete(?ETS_MSG_INBOX, Key)
-    end, Expired),
-    case length(Expired) of
-        0 -> ok;
-        N -> ?LOG_INFO("inbox sweep: deleted ~w expired messages", [N])
-    end.
+    pluto_inbox:queue_inbox_message(AgentId, Event).

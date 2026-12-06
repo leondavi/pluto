@@ -10,6 +10,8 @@
 %%====================================================================
 
 setup() ->
+    %% Start clean: the shutdown flush persists state between runs.
+    os:cmd("rm -rf /tmp/pluto/test_v0243"),
     application:set_env(pluto, persistence_dir, "/tmp/pluto/test_v0243"),
     application:set_env(pluto, event_log_dir,   "/tmp/pluto/test_v0243_ev"),
     application:set_env(pluto, signal_dir,      "/tmp/pluto/test_v0243_sig"),

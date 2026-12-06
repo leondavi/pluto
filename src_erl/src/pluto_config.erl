@@ -17,7 +17,7 @@
 -include("pluto.hrl").
 
 %% API
--export([get/2, load_json_config/0, get_bind_ip/0]).
+-export([get/2, load_json_config/0, get_bind_ip/0, apply_env_overrides/0]).
 
 %%====================================================================
 %% API
@@ -78,7 +78,60 @@ load_json_config() ->
             end;
         none ->
             ok
+    end,
+    apply_env_overrides().
+
+%% @doc Environment overrides, applied last so they beat sys.config and
+%% the JSON file (lets a launcher run a second instance side by side):
+%%   PLUTO_HOST       -> host
+%%   PLUTO_PORT       -> tcp_port
+%%   PLUTO_HTTP_PORT  -> http_port ("disabled" turns HTTP off)
+%%   PLUTO_STATE_DIR  -> persistence_dir = $DIR/state,
+%%                       event_log_dir   = $DIR/events
+%% signal_dir is client IPC and stays as configured. An invalid value is
+%% logged and ignored.
+-spec apply_env_overrides() -> ok.
+apply_env_overrides() ->
+    env_override("PLUTO_HOST", fun parse_host/1, host),
+    env_override("PLUTO_PORT", fun parse_port/1, tcp_port),
+    env_override("PLUTO_HTTP_PORT", fun parse_http_port/1, http_port),
+    case os:getenv("PLUTO_STATE_DIR") of
+        Dir when is_list(Dir), Dir =/= "" ->
+            application:set_env(?APP, persistence_dir, filename:join(Dir, "state")),
+            application:set_env(?APP, event_log_dir, filename:join(Dir, "events"));
+        _ ->
+            ok
+    end,
+    ok.
+
+env_override(Var, Parse, Key) ->
+    case os:getenv(Var) of
+        false -> ok;
+        ""    -> ok;
+        Raw ->
+            case Parse(string:trim(Raw)) of
+                {ok, V} ->
+                    application:set_env(?APP, Key, V);
+                error ->
+                    ?LOG_WARN("Ignoring invalid ~s=~p", [Var, Raw])
+            end
     end.
+
+parse_host(S) ->
+    case inet:parse_address(S) of
+        {ok, _} -> {ok, S};
+        _       -> error
+    end.
+
+parse_port(S) ->
+    try list_to_integer(S) of
+        N when N > 0, N < 65536 -> {ok, N};
+        _ -> error
+    catch _:_ -> error
+    end.
+
+parse_http_port("disabled") -> {ok, disabled};
+parse_http_port(S) -> parse_port(S).
 
 %%====================================================================
 %% Internal functions
@@ -142,7 +195,9 @@ apply_smarttasks(#{<<"smarttasks">> := M}) when is_map(M) ->
              <<"max_per_agent">>  => smarttasks_max_per_agent,
              <<"idle_after_ms">>  => smarttasks_idle_after_ms,
              <<"min_free_bytes">> => smarttasks_min_free_bytes,
-             <<"allow_remote">>   => smarttasks_allow_remote},
+             <<"allow_remote">>   => smarttasks_allow_remote,
+             <<"env_passthrough">> => smarttasks_env_passthrough,
+             <<"retention_ms">>   => smarttasks_retention_ms},
     maps:foreach(fun(JsonKey, AppKey) ->
         case M of
             #{JsonKey := V} -> application:set_env(?APP, AppKey, convert_value(AppKey, V));

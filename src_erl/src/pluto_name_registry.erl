@@ -26,10 +26,7 @@
 -export([
     start_link/0,
     reserve_name/3,
-    release_name/1,
-    is_registered/1,
-    owner_of/1,
-    list_names/0
+    release_name/1
 ]).
 
 %% gen_server callbacks
@@ -67,24 +64,6 @@ reserve_name(AgentId, OwnerRef, SessionType) ->
 -spec release_name(binary()) -> ok.
 release_name(AgentId) ->
     gen_server:call(?MODULE, {release, AgentId}).
-
-%% @doc Check if a name is currently reserved.
--spec is_registered(binary()) -> boolean().
-is_registered(AgentId) ->
-    ets:member(?NAME_TABLE, AgentId).
-
-%% @doc Get the owner of a name. Returns {ok, OwnerRef, SessionType} or error.
--spec owner_of(binary()) -> {ok, pid() | binary(), tcp | http | stateless} | {error, not_found}.
-owner_of(AgentId) ->
-    case ets:lookup(?NAME_TABLE, AgentId) of
-        [{AgentId, OwnerRef, SType, _Ts}] -> {ok, OwnerRef, SType};
-        [] -> {error, not_found}
-    end.
-
-%% @doc List all registered names.
--spec list_names() -> [binary()].
-list_names() ->
-    [Name || {Name, _, _, _} <- ets:tab2list(?NAME_TABLE)].
 
 %%====================================================================
 %% gen_server callbacks

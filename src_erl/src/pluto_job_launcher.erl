@@ -23,12 +23,24 @@ follower(_) -> #{}.
 launch(#{<<"id">> := Id} = P, Env, ReplyTo) ->
     Spec = (maps:merge(maps:with(?JOB_LAUNCH_KEYS, P), follower(P)))
            #{<<"env">> => Env,
+             <<"env_passthrough">> => env_passthrough(),
              <<"min_free_bytes">> => pluto_config:get(smarttasks_min_free_bytes,
                                                       ?DEFAULT_JOB_MIN_FREE_BYTES)},
     Line = pluto_protocol_json:encode_line(
              maps:filter(fun(_, V) -> V =/= null end, Spec)),
     spawn(fun() -> ReplyTo ! {spawned, Id, run_runner(Id, Line)} end),
     ok.
+
+%% Names of extra server environment variables a job may inherit
+%% (smarttasks.env_passthrough); by default only a small allowlist does
+%% (see SERVER_ENV_ALLOW in priv/pluto_job_runner.py).
+env_passthrough() ->
+    case pluto_config:get(smarttasks_env_passthrough, []) of
+        L when is_list(L) ->
+            [unicode:characters_to_binary(V) || V <- L,
+             is_binary(V) orelse (is_list(V) andalso io_lib:printable_list(V))];
+        _ -> []
+    end.
 
 run_runner(Id, Line) ->
     case pluto_job_store:run(?JOB_RUNNER_SCRIPT, ["run", pluto_job_store:dir(Id)],

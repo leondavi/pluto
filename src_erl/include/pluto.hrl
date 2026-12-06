@@ -17,7 +17,7 @@
 -define(APP, pluto).
 
 %% ── Version ─────────────────────────────────────────────────────────────────
--define(VERSION, "0.6.0").
+-define(VERSION, "0.6.1").
 
 %% ── Default configuration values ────────────────────────────────────────────
 -define(DEFAULT_TCP_PORT,               9000).
@@ -28,7 +28,7 @@
 -define(DEFAULT_HEARTBEAT_TIMEOUT_MS,   30000).
 -define(DEFAULT_HEARTBEAT_REMINDER_MS,  600000). %% broadcast reminder every 10 min
 -define(DEFAULT_RECONNECT_GRACE_MS,     30000).
--define(DEFAULT_MAX_WAIT_MS,            60000).
+-define(DEFAULT_MAX_WAIT_MS,            infinity).
 -define(DEFAULT_HTTP_SESSION_TTL_MS,    300000).  %% 5 minutes for HTTP agents
 -define(DEFAULT_HTTP_SESSION_SWEEP_MS,  10000).   %% sweep HTTP sessions every 10s
 -define(DEFAULT_FLUSH_INTERVAL,         60000).

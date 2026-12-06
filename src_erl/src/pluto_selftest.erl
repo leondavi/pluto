@@ -11,7 +11,11 @@
 -include("pluto.hrl").
 
 %% API
--export([run/0]).
+-export([run/0, connect_ip/0]).
+
+%% Every agent the self-test registers starts with this prefix; they are
+%% removed again when it ends.
+-define(PREFIX, <<"selftest-">>).
 
 %%====================================================================
 %% API
@@ -23,7 +27,9 @@
 run() ->
     Port = pluto_config:get(tcp_port, ?DEFAULT_TCP_PORT),
     Start = erlang:monotonic_time(millisecond),
-    Results = run_checks(Port),
+    Results = try run_checks(Port)
+              after cleanup()
+              end,
     End = erlang:monotonic_time(millisecond),
     Duration = End - Start,
 
@@ -145,11 +151,15 @@ check_list_agents(Port) ->
             {list_agents, fail, fmt("unexpected: ~p", [Other])}
     end.
 
+%% Fan-out is checked with a publish on a topic only self-test agents
+%% use: a real broadcast would land in every real agent's inbox.
 check_broadcast(Port) ->
     AgentId = <<"selftest-bc-", (rand_id())/binary>>,
     Cmds = [
         #{<<"op">> => <<"register">>, <<"agent_id">> => AgentId},
-        #{<<"op">> => <<"broadcast">>, <<"payload">> => #{<<"msg">> => <<"selftest">>}},
+        #{<<"op">> => <<"publish">>,
+          <<"topic">> => <<"selftest.", (rand_id())/binary>>,
+          <<"payload">> => #{<<"msg">> => <<"selftest">>}},
         #{<<"op">> => <<"unregister">>}
     ],
     case send_multi_recv(Port, Cmds) of
@@ -289,9 +299,39 @@ check_admin_fencing_seq(Port) ->
 %% TCP helpers
 %%====================================================================
 
+%% @doc Address the self-test connects to: the configured bind address,
+%% or loopback when bound to every interface.
+-spec connect_ip() -> inet:ip_address().
+connect_ip() ->
+    case pluto_config:get_bind_ip() of
+        {0, 0, 0, 0}             -> {127, 0, 0, 1};
+        {0, 0, 0, 0, 0, 0, 0, 0} -> {0, 0, 0, 0, 0, 0, 0, 1};
+        Ip                       -> Ip
+    end.
+
+%% @private Remove the self-test's agents, their locks and counters once
+%% their sessions have ended (each ends with unregister or a close).
+cleanup() ->
+    wait_sessions_ended(50),
+    catch pluto_msg_hub:purge_agents(?PREFIX),
+    ok.
+
+wait_sessions_ended(0) -> ok;
+wait_sessions_ended(N) ->
+    Live = [A || #agent{agent_id = A, status = S} <- ets:tab2list(?ETS_AGENTS),
+                 is_selftest(A),
+                 S =:= connected orelse S =:= recovered orelse S =:= recovered_from_file],
+    case Live of
+        [] -> ok;
+        _  -> timer:sleep(20), wait_sessions_ended(N - 1)
+    end.
+
+is_selftest(<<"selftest-", _/binary>>) -> true;
+is_selftest(_) -> false.
+
 %% @private Send a single JSON request and receive the response.
 send_recv(Port, Req) ->
-    case gen_tcp:connect({127, 0, 0, 1}, Port,
+    case gen_tcp:connect(connect_ip(), Port,
                          [binary, {packet, line}, {active, false}], 2000) of
         {ok, Sock} ->
             Line = pluto_protocol_json:encode_line(Req),
@@ -310,7 +350,7 @@ send_recv(Port, Req) ->
 
 %% @private Send multiple JSON requests on one connection and collect responses.
 send_multi_recv(Port, Reqs) ->
-    case gen_tcp:connect({127, 0, 0, 1}, Port,
+    case gen_tcp:connect(connect_ip(), Port,
                          [binary, {packet, line}, {active, false}], 2000) of
         {ok, Sock} ->
             %% Send all requests

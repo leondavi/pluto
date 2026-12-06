@@ -30,7 +30,10 @@
     get_agent_stats/0,
     get_agent_stats/1,
     get_summary/0,
-    reset/0
+    reset/0,
+    smarttasks_health/0,
+    drop_agent/1,
+    prune_agents/1
 ]).
 
 %% gen_server callbacks
@@ -118,6 +121,24 @@ inc_agent(AgentId, Key, N) when is_binary(AgentId), is_atom(Key), is_integer(N),
     end,
     ok.
 
+%% @doc Delete every per-agent counter of an agent.
+-spec drop_agent(binary()) -> ok.
+drop_agent(AgentId) ->
+    catch ets:match_delete(?ETS_AGENT_STATS, {{AgentId, '_'}, '_'}),
+    ok.
+
+%% @doc Delete the per-agent counters of every agent for which
+%% `Keep(AgentId)' is false. Returns the number of agents dropped.
+-spec prune_agents(fun((binary()) -> boolean())) -> non_neg_integer().
+prune_agents(Keep) ->
+    Ids = try lists:usort([Id || [Id] <- ets:match(?ETS_AGENT_STATS,
+                                                    {{'$1', '_'}, '_'})])
+          catch _:_ -> []
+          end,
+    Gone = [Id || Id <- Ids, not Keep(Id)],
+    lists:foreach(fun drop_agent/1, Gone),
+    length(Gone).
+
 %% @doc Get all global counters as a map.
 -spec get_all() -> map().
 get_all() ->
@@ -178,9 +199,10 @@ init([]) ->
     ?LOG_INFO("pluto_stats started"),
     {ok, #state{started_at = StartedAt}}.
 
-handle_call(get_summary, _From, #state{started_at = StartedAt} = State) ->
+handle_call(get_summary, _From, #state{started_at = StatsStartedAt} = State) ->
     Now = erlang:system_time(millisecond),
-    UptimeMs = Now - StartedAt,
+    %% Server uptime, not this process's: pluto_stats may have restarted.
+    UptimeMs = Now - pluto_app:started_at(StatsStartedAt),
 
     %% Global counters
     GlobalCounters = get_all(),
@@ -211,12 +233,14 @@ handle_call(get_summary, _From, #state{started_at = StartedAt} = State) ->
             <<"total_agents">> => TotalAgents,
             <<"selftest_agents">> => SelfTestAgents,
             <<"pending_waiters">> => PendingWaiters,
-            <<"wait_graph_edges">> => WaitGraphEdges
+            <<"wait_graph_edges">> => WaitGraphEdges,
+            <<"smarttasks">> => smarttasks_health()
         }
     },
     {reply, Summary, State};
 
 handle_call(reset, _From, State) ->
+    %% (counters only; uptime is the server's)
     ets:delete_all_objects(?ETS_STATS),
     ets:delete_all_objects(?ETS_AGENT_STATS),
     lists:foreach(fun(Key) ->
@@ -235,3 +259,12 @@ handle_info(_Info, State) ->
 
 terminate(_Reason, _State) ->
     ok.
+
+%% @doc "up" while the SmartTasks job supervisor runs, "down" once it gave
+%% up (it is a temporary child of pluto_sup and is not restarted).
+-spec smarttasks_health() -> binary().
+smarttasks_health() ->
+    case whereis(pluto_job_sup) of
+        P when is_pid(P) -> <<"up">>;
+        _                -> <<"down">>
+    end.

@@ -19,7 +19,9 @@
 
 -include("pluto.hrl").
 
--export([create/1, list/0, revoke/1, open_link/1, join/2, member/1]).
+-export([create/1, list/0, revoke/1, revoke_member/1, open_link/1, join/2, member/1]).
+
+-define(CACHE, {?MODULE, cache}).
 
 -define(INVITE_FILE, "invites.json").
 -define(SECRET_BYTES, 24).                        %% 48 hex characters
@@ -89,13 +91,20 @@ open_link(Token) ->
         [] -> {error, <<"unknown_link">>}
     end.
 
-%% @doc Join through an open link: returns a new key for `Agent'.
+%% @doc Join through an open link: returns a new key for `Agent'. A name
+%% that already joined is refused: otherwise anyone holding a link could
+%% get a key that acts as another agent. The user frees a name with
+%% revoke_member/1.
 -spec join(binary(), binary()) -> {ok, binary()} | {error, binary()}.
 join(Token, Agent) ->
     Hash = digest(Token),
     update(fun(S) ->
         Now = now_ms(),
+        Taken = lists:any(fun(M) -> maps:get(<<"agent">>, M, undefined) =:= Agent end,
+                          members(S)),
         case lists:partition(fun(L) -> maps:get(<<"hash">>, L) =:= Hash end, links(S)) of
+            {[#{<<"expires_ms">> := Exp}], _} when Exp > Now, Taken ->
+                {error, <<"agent_already_joined">>};
             {[#{<<"expires_ms">> := Exp} = L], Rest} when Exp > Now ->
                 Key = secret(),
                 M = #{<<"hash">> => digest(Key), <<"agent">> => Agent,
@@ -107,15 +116,49 @@ join(Token, Agent) ->
         end
     end).
 
-%% @doc The agent a key was given to, for the key check.
+%% @doc Withdraw the key of a joined agent (its name can join again).
+-spec revoke_member(binary() | undefined) -> {ok, map()} | {error, binary()}.
+revoke_member(Agent) when is_binary(Agent), Agent =/= <<>> ->
+    update(fun(S) ->
+        {Gone, Keep} = lists:partition(
+                         fun(M) -> maps:get(<<"agent">>, M, undefined) =:= Agent end,
+                         members(S)),
+        case Gone of
+            [] -> {error, <<"unknown_agent">>};
+            _  -> {ok, S#{members := Keep}, #{<<"revoked">> => length(Gone)}}
+        end
+    end);
+revoke_member(_) ->
+    {error, <<"missing_field_agent">>}.
+
+%% @doc The agent a key was given to, for the key check. Served from a
+%% cache that is rebuilt only when invites.json changes.
 -spec member(binary()) -> {ok, binary()} | error.
 member(Key) when is_binary(Key), Key =/= <<>> ->
     Hash = digest(Key),
-    case [M || M <- members(load()), crypto:hash_equals(maps:get(<<"hash">>, M), Hash)] of
-        [#{<<"agent">> := A} | _] -> {ok, A};
-        [] -> error
+    case maps:find(Hash, member_index()) of
+        {ok, A} -> {ok, A};
+        error   -> error
     end;
 member(_) -> error.
+
+%% digest => agent, keyed on the file's identity so another writer (or a
+%% restore) is noticed.
+member_index() ->
+    Path = path(),
+    Stamp = case file:read_file_info(Path, [{time, posix}]) of
+                {ok, I} -> {Path, element(2, I), element(6, I), element(9, I)};
+                _       -> {Path, none}
+            end,
+    case persistent_term:get(?CACHE, undefined) of
+        {Stamp, Index} -> Index;
+        _ ->
+            Index = maps:from_list([{H, A} || #{<<"hash">> := H, <<"agent">> := A}
+                                                  <- members(load()),
+                                              is_binary(H)]),
+            persistent_term:put(?CACHE, {Stamp, Index}),
+            Index
+    end.
 
 %%====================================================================
 %% Storage
@@ -155,7 +198,7 @@ update(Fun) ->
             {ok, New, Result} ->
                 Doc = #{<<"links">> => links(New), <<"members">> => members(New)},
                 case pluto_job_store:write_json(path(), Doc, sync) of
-                    ok         -> {ok, Result};
+                    ok         -> persistent_term:erase(?CACHE), {ok, Result};
                     {error, _} -> {error, <<"disk_error_invites">>}
                 end;
             E -> E

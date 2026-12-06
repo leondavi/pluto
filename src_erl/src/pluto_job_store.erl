@@ -13,6 +13,7 @@
 -export([home/0, jobs_dir/0, dir/1, is_dir/1, file/2, file_bin/2, valid_id/1, new_id/0, origin/0,
          ensure_home/0, key/0, host_id/0, lock_home/0,
          read_json/1, write_json/2, write_json/3, append_jsonl/2, read_jsonl/1,
+         read_jsonl_tail/2,
          run/2, run/4, kill_port/1, python/0, script/1, ident/1, hex/1, opt/2, opt/3, now_ms/0]).
 
 -ifdef(TEST).
@@ -222,6 +223,45 @@ append_jsonl(Path, Map) ->
 
 %% @doc Objects of a JSON-lines file. Unparseable lines (a torn write at
 %% power loss) are skipped.
+%% @doc The last Limit valid lines of a JSON-lines file, newest first.
+%% Reads backwards in blocks, so the cost follows Limit, not file size.
+-spec read_jsonl_tail(file:filename_all(), integer()) -> [map()].
+read_jsonl_tail(_Path, Limit) when not is_integer(Limit); Limit =< 0 ->
+    [];
+read_jsonl_tail(Path, Limit) ->
+    case file:open(Path, [read, raw, binary]) of
+        {ok, Fd} ->
+            try
+                {ok, Size} = file:position(Fd, eof),
+                tail_back(Fd, Size, <<>>, Limit)
+            catch _:_ -> []
+            after file:close(Fd)
+            end;
+        _ -> []
+    end.
+
+tail_back(Fd, Pos, Acc, Limit) ->
+    Lines = binary:split(Acc, <<"\n">>, [global]),
+    %% Unless at the start of the file, the first piece may be partial.
+    Whole = case Pos of
+                0 -> Lines;
+                _ -> tl(Lines)
+            end,
+    Maps = lists:filtermap(fun(L) ->
+                               case pluto_protocol_json:decode(L) of
+                                   {ok, M} when is_map(M) -> {true, M};
+                                   _ -> false
+                               end
+                           end, [L || L <- Whole, L =/= <<>>]),
+    case Pos =:= 0 orelse length(Maps) >= Limit of
+        true ->
+            lists:sublist(lists:reverse(Maps), Limit);
+        false ->
+            Block = min(65536, Pos),
+            {ok, Chunk} = file:pread(Fd, Pos - Block, Block),
+            tail_back(Fd, Pos - Block, <<Chunk/binary, Acc/binary>>, Limit)
+    end.
+
 -spec read_jsonl(file:filename_all()) -> [map()].
 read_jsonl(Path) ->
     case file:read_file(Path) of
@@ -281,7 +321,8 @@ collect(Port, Acc, Deadline) ->
         {Port, {data, D}}        -> collect(Port, <<Acc/binary, D/binary>>, Deadline);
         {Port, {exit_status, S}} -> {ok, S, string:trim(Acc)}
     after Left ->
-        catch port_close(Port),
+        %% Closing the port alone leaves the helper running: kill it.
+        kill_port(Port),
         {error, timeout}
     end.
 

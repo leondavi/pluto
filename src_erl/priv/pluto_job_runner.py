@@ -277,7 +277,7 @@ class Runner:
 
     def popen(self, fd):
         spec = self.spec
-        env = dict(os.environ)
+        env = server_env(os.environ, spec.get("env_passthrough") or [])
         env.update(spec.get("base_env") or {})
         env.update(spec.get("env") or {})
         env["PLUTO_JOB_ID"] = os.path.basename(self.dir)
@@ -573,6 +573,20 @@ def daemonize(job_dir, spec, umask):
     os.write(w, b"ready")
     os.close(w)
     runner.loop()
+
+
+# Variables of the server's own environment a job may see. The rest (tokens,
+# agent sockets, ...) stays with the server: any agent that can start a job
+# could otherwise read it. The job's base_env/env (from the agent) and the
+# smarttasks.env_passthrough config add to this.
+SERVER_ENV_ALLOW = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "SHELL",
+                    "TMPDIR", "TERM", "TZ", "PLUTO_SMARTTASKS_HOME")
+
+
+def server_env(environ, passthrough):
+    keep = set(SERVER_ENV_ALLOW) | {str(k) for k in passthrough}
+    return {k: v for k, v in environ.items()
+            if k in keep or k.startswith("LC_")}
 
 
 def main(argv):
